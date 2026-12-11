@@ -60,7 +60,13 @@ export default function App() {
 
   const [tab, setTab] = useState('registrar');
   const [regSubTab, setRegSubTab] = useState('manual');
-  const [categories, setCategories] = useState(DEFAULT_CATS);
+  const [categories, setCategories] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_cats_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return DEFAULT_CATS;
+  });
   const [methods, setMethods] = useState(() => {
     try {
       const s = localStorage.getItem('pp_metodos_v1');
@@ -118,6 +124,10 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem('pp_metodos_v1', JSON.stringify(methods)); } catch (_) {}
   }, [methods]);
+
+  useEffect(() => {
+    try { localStorage.setItem('pp_cats_v1', JSON.stringify(categories)); } catch (_) {}
+  }, [categories]);
 
   function toast(msg, kind = 'ok') {
     setToastState({ msg, kind, visible: true });
@@ -482,6 +492,24 @@ export default function App() {
       }
     } else {
       toast('✓ Bancos guardados localmente');
+    }
+  }
+
+  async function handleSaveCategories(newCats) {
+    setCategories(newCats);
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, { action: 'saveCategories', categories: newCats });
+        applyRemoteData(res);
+        toast('✓ Categorías guardadas en Google Sheets');
+      } catch (err) {
+        toast(`Error al guardar categorías: ${err.message}`, 'err');
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      toast('✓ Categorías guardadas localmente');
     }
   }
 
@@ -961,6 +989,7 @@ export default function App() {
                 onTestConnection={testConnection} onSync={syncFromSheet} busy={busy}
                 themeState={themeState} setThemeState={setThemeState}
                 methods={methods} onSaveMethods={handleSaveMethods}
+                categories={categories} onSaveCategories={handleSaveCategories}
                 movs={movs} msiRowsCount={msiRowsCount}
                 onExportCsv={exportCsv}
                 onResetDemo={() => { setMovs(buildDemoMovements()); toast('Datos de ejemplo restaurados', 'info'); }}

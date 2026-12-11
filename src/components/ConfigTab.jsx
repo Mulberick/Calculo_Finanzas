@@ -4,12 +4,15 @@ import { isoDate } from '../utils/finance';
 
 export default function ConfigTab({
   config, setConfig, connStatus, onTestConnection, onSync, busy,
-  themeState, setThemeState, methods, onSaveMethods, movs, msiRowsCount,
-  onExportCsv, onResetDemo, toast,
+  themeState, setThemeState, methods, onSaveMethods, categories, onSaveCategories,
+  movs, msiRowsCount, onExportCsv, onResetDemo, toast,
 }) {
   const [editBanks, setEditBanks] = useState(false);
   const [draftMethods, setDraftMethods] = useState(methods);
   const [newMet, setNewMet] = useState({ n: '', corte: '', color: '#85CED1' });
+  const [editCats, setEditCats] = useState(false);
+  const [draftCats, setDraftCats] = useState(categories);
+  const [newCat, setNewCat] = useState({ tipo: 'Egreso', name: '' });
   const [pinInput, setPinInput] = useState(config.pin || '');
   const [urlInput, setUrlInput] = useState(config.scriptUrl || '');
   const [tokenInput, setTokenInput] = useState(config.token || '');
@@ -38,6 +41,26 @@ export default function ConfigTab({
     const next = [...draftMethods, { n, corte: Math.max(0, Math.min(31, parseInt(newMet.corte, 10) || 0)), color: newMet.color }];
     setDraftMethods(next);
     setNewMet({ n: '', corte: '', color: '#85CED1' });
+  }
+
+  function toggleEditCats() {
+    if (!editCats) {
+      setDraftCats({ Ingreso: [...(categories.Ingreso || [])], Egreso: [...(categories.Egreso || [])] });
+      setEditCats(true);
+    } else {
+      onSaveCategories(draftCats);
+      setEditCats(false);
+    }
+  }
+
+  function addNewCat(e) {
+    e.preventDefault();
+    const name = newCat.name.trim();
+    if (!name) return toast('Escribe el nombre de la categoría', 'err');
+    const list = draftCats[newCat.tipo] || [];
+    if (list.some(c => c.toLowerCase() === name.toLowerCase())) return toast('Esa categoría ya existe', 'err');
+    setDraftCats({ ...draftCats, [newCat.tipo]: [...list, name] });
+    setNewCat({ ...newCat, name: '' });
   }
 
   function saveConnForm(e) {
@@ -294,6 +317,69 @@ export default function ConfigTab({
             )}
           </div>
         </div>
+      </div>
+
+      {/* Categorías de Ingresos y Egresos */}
+      <div className="card p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="font-semibold">Categorías de ingresos y egresos</h2>
+              <span className="badge b-pink">Hoja Listas</span>
+            </div>
+            <p className="text-xs muted">Se sincronizan en tu Google Sheet (columnas D y F de Listas)</p>
+          </div>
+          <button type="button" onClick={toggleEditCats} disabled={busy}
+            className={`btn ${editCats ? 'btn-primary' : ''}`} style={{ minHeight: 38, fontSize: 13 }}>
+            {editCats ? '✓ Listo' : '✎ Editar categorías'}
+          </button>
+        </div>
+
+        {!editCats ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div>
+              <p className="font-semibold t-neg mb-2">Egresos ({(categories.Egreso || []).length})</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(categories.Egreso || []).map(c => <span key={c} className="badge b-neu">{c}</span>)}
+              </div>
+            </div>
+            <div>
+              <p className="font-semibold t-ok mb-2">Ingresos ({(categories.Ingreso || []).length})</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(categories.Ingreso || []).map(c => <span key={c} className="badge b-ok">{c}</span>)}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {['Egreso', 'Ingreso'].map(t => (
+                <div key={t} className="space-y-2">
+                  <p className={`text-xs font-semibold ${t === 'Ingreso' ? 't-ok' : 't-neg'}`}>{t === 'Ingreso' ? 'Ingresos' : 'Egresos'}</p>
+                  <ul className="space-y-2">
+                    {(draftCats[t] || []).map((c, idx) => (
+                      <li key={idx} className="flex items-center gap-2">
+                        <input value={c} aria-label={`Categoría ${t}`} className="field flex-1"
+                          onChange={e => setDraftCats({ ...draftCats, [t]: draftCats[t].map((x, i) => i === idx ? e.target.value : x) })} />
+                        <button type="button" disabled={(draftCats[t] || []).length <= 1} aria-label={`Eliminar ${c}`}
+                          onClick={() => setDraftCats({ ...draftCats, [t]: draftCats[t].filter((_, i) => i !== idx) })}
+                          className="btn btn-danger w-11 px-0">✕</button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={addNewCat} className="flex flex-wrap gap-2 pt-2" style={{ borderTop: '1px solid var(--line)' }}>
+              <select value={newCat.tipo} onChange={e => setNewCat({ ...newCat, tipo: e.target.value })} className="field w-auto">
+                <option>Egreso</option><option>Ingreso</option>
+              </select>
+              <input value={newCat.name} onChange={e => setNewCat({ ...newCat, name: e.target.value })}
+                placeholder="Nueva categoría (ej. Mascotas)" className="field flex-1 min-w-[160px]" />
+              <button type="submit" className="btn btn-primary">+ Agregar</button>
+            </form>
+          </div>
+        )}
       </div>
     </div>
   );
