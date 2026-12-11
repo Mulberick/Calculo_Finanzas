@@ -1,0 +1,18 @@
+{
+  "name": "Presupuestos Personales",
+  "short_name": "Presupuestos",
+  "description": "Registro rápido de ingresos, egresos, MSI y tickets conectado a Google Sheets y Drive.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#524D36",
+  "theme_color": "#3B3726",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,1064 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEFAULT_CATS, DEFAULT_METODOS, MESES, MSI_ALL, MSI_STATIC, SAMPLE_STATEMENT,
+  buildDemoMovements, cleanConcept, fdate, fdt, isoDate, money, parseCSVStatement,
+  parseIso, pctS, schedule, suggestCat, sum,
+} from './utils/finance';
+import { applyThemeToDom, getPalette } from './utils/themes';
+import { callAppsScript } from './utils/api';
+import { DashboardGeneral, DashboardMsi } from './components/Dashboards';
+import ConfigTab from './components/ConfigTab';
+
+const TODAY = new Date();
+TODAY.setHours(0, 0, 0, 0);
+
+const ICON = {
+  registrar: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
+  movimientos: '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>',
+  general: '<path d="M3 20h18"/><rect x="5" y="11" width="3" height="7" rx="1"/><rect x="10.5" y="6" width="3" height="12" rx="1"/><rect x="16" y="13" width="3" height="5" rx="1"/>',
+  msi: '<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6.5 15h4"/>',
+  conexion: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+};
+
+const TABS = [
+  { id: 'registrar', short: 'Registrar', long: 'Registrar' },
+  { id: 'movimientos', short: 'Movim.', long: 'Movimientos' },
+  { id: 'general', short: 'General', long: 'Dashboard General' },
+  { id: 'msi', short: 'MSI', long: 'Dashboard MSI' },
+  { id: 'conexion', short: 'Config.', long: 'Configuración' },
+];
+
+const origenBadge = o => o === 'Estado de cuenta'
+  ? <span className="badge b-sand">Estado de cuenta</span>
+  : o === 'Ticket'
+    ? <span className="badge b-pri">Ticket</span>
+    : <span className="badge b-neu">Manual</span>;
+
+export default function App() {
+  const appRef = useRef(null);
+  const regFormRef = useRef(null);
+  const ticketInputRef = useRef(null);
+
+  const [config, setConfig] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_config_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return { scriptUrl: '', token: '', driveRoot: 'presupuestos_personales', driveTickets: 'tickets', quality: 70, pinEnabled: false, pin: '' };
+  });
+
+  const [themeState, setThemeState] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_theme_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return { id: 'principal', mode: 'dark', custom: { bg: '#524D36', surface: '#46412D', primary: '#85CED1', sand: '#D1C686', ok: '#C3D186', red: '#D18885' } };
+  });
+
+  const [unlocked, setUnlocked] = useState(() => !(config.pinEnabled && config.pin));
+  const [pinAttempt, setPinAttempt] = useState('');
+
+  const [tab, setTab] = useState('registrar');
+  const [regSubTab, setRegSubTab] = useState('manual');
+  const [categories, setCategories] = useState(DEFAULT_CATS);
+  const [methods, setMethods] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_metodos_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return DEFAULT_METODOS;
+  });
+  const [movs, setMovs] = useState(() => buildDemoMovements());
+  const [msiRowsCount, setMsiRowsCount] = useState(0);
+  const [connStatus, setConnStatus] = useState({ connected: false, message: 'Usando datos de ejemplo locales. Configura la URL de Apps Script en Configuración.', sheetName: '', sheetId: '', sheetUrl: '' });
+  const [busy, setBusy] = useState(false);
+
+  const [toastState, setToastState] = useState({ msg: '', kind: 'ok', visible: false });
+  const toastTimer = useRef(null);
+  const [tip, setTip] = useState(null);
+
+  // Registro rápido state
+  const [tipo, setTipo] = useState('Egreso');
+  const [monto, setMonto] = useState('');
+  const [fecha, setFecha] = useState(isoDate(TODAY));
+  const [cat, setCat] = useState(DEFAULT_CATS.Egreso[0]);
+  const [concepto, setConcepto] = useState('');
+  const [pres, setPres] = useState('');
+  const [metodo, setMetodo] = useState(methods[0]?.n || 'NU');
+  const [pagoModo, setPagoModo] = useState('contado');
+  const [mesesModo, setMesesModo] = useState('3');
+  const [customMeses, setCustomMeses] = useState('9');
+  const [ticketFile, setTicketFile] = useState(null); // { name, origKb, compKb, w, h, dataUrl }
+  const [formErr, setFormErr] = useState({ monto: false, concepto: false });
+
+  // Estado de cuenta state
+  const [impMetodo, setImpMetodo] = useState('NU');
+  const [impFile, setImpFile] = useState('');
+  const [drafts, setDrafts] = useState([]);
+
+  // Movimientos filters & modals
+  const [mSearch, setMSearch] = useState('');
+  const [showFilters, setShowFilters] = useState(false);
+  const [fx, setFx] = useState({ anio: 'Todos', mes: 'Todos', tipo: 'Todos', cat: 'Todas', metodo: 'Todos', origen: 'Todos', orden: 'desc' });
+  const [editing, setEditing] = useState(null);
+  const [confirmDel, setConfirmDel] = useState(false);
+  const [ticketModal, setTicketModal] = useState(null); // { mov, dataUrl, loading, error }
+
+  const palette = useMemo(() => getPalette(themeState), [themeState]);
+
+  useEffect(() => {
+    applyThemeToDom(appRef.current, themeState);
+    try { localStorage.setItem('pp_theme_v1', JSON.stringify(themeState)); } catch (_) {}
+  }, [themeState]);
+
+  useEffect(() => {
+    try { localStorage.setItem('pp_config_v1', JSON.stringify(config)); } catch (_) {}
+  }, [config]);
+
+  useEffect(() => {
+    try { localStorage.setItem('pp_metodos_v1', JSON.stringify(methods)); } catch (_) {}
+  }, [methods]);
+
+  function toast(msg, kind = 'ok') {
+    setToastState({ msg, kind, visible: true });
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToastState(s => ({ ...s, visible: false })), 3800);
+  }
+
+  function handleTip(e, text) {
+    if (!e || !text) { setTip(null); return; }
+    setTip({ text, x: e.clientX, y: e.clientY });
+  }
+
+  function applyRemoteData(data) {
+    if (data.categories) setCategories(data.categories);
+    if (data.methods?.length) setMethods(data.methods);
+    if (data.movements) setMovs(data.movements);
+    if (typeof data.msiRowsCount === 'number') setMsiRowsCount(data.msiRowsCount);
+    if (data.sheetUrl || data.sheetName || data.sheetId) {
+      setConnStatus(s => ({
+        ...s,
+        sheetName: data.sheetName || s.sheetName,
+        sheetId: data.sheetId || s.sheetId,
+        sheetUrl: data.sheetUrl || s.sheetUrl,
+      }));
+    }
+  }
+
+  async function syncFromSheet(urlOverride, tokenOverride) {
+    const cfg = { ...config, scriptUrl: urlOverride ?? config.scriptUrl, token: tokenOverride ?? config.token };
+    if (!cfg.scriptUrl) {
+      toast('Pega primero la URL del Web App en Configuración', 'info');
+      return;
+    }
+    setBusy(true);
+    try {
+      const data = await callAppsScript(cfg, { action: 'getData' });
+      applyRemoteData(data);
+      setConnStatus({
+        connected: true,
+        message: `Conectado · ${data.movements.length} movimientos sincronizados`,
+        sheetName: data.sheetName || 'Google Sheet conectado',
+        sheetId: data.sheetId || '',
+        sheetUrl: data.sheetUrl || '',
+      });
+      toast('✓ Datos sincronizados desde Google Sheets');
+    } catch (err) {
+      setConnStatus(s => ({ ...s, connected: false, message: `Error: ${err.message}` }));
+      toast(err.message, 'err');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function testConnection(urlOverride, tokenOverride) {
+    const cfg = { ...config, scriptUrl: urlOverride ?? config.scriptUrl, token: tokenOverride ?? config.token };
+    if (!cfg.scriptUrl) return toast('Pega primero la URL del Web App de Apps Script', 'info');
+    setBusy(true);
+    try {
+      const data = await callAppsScript(cfg, { action: 'ping' });
+      setConnStatus({
+        connected: true,
+        message: `Conexión exitosa · ${data.sheetName} (${data.dbRows} movs, ${data.msiRows} MSI)`,
+        sheetName: data.sheetName || '',
+        sheetId: data.sheetId || '',
+        sheetUrl: data.sheetUrl || '',
+      });
+      toast('✓ Conexión verificada');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Cargar automáticamente al iniciar si ya hay URL guardada
+  useEffect(() => {
+    if (config.scriptUrl) {
+      syncFromSheet();
+    }
+  }, []);
+
+  // Mantener categoría válida al cambiar tipo
+  useEffect(() => {
+    const list = categories[tipo] || [];
+    if (list.length && !list.includes(cat)) setCat(list[0]);
+    if (tipo === 'Ingreso' && pagoModo === 'msi') setPagoModo('contado');
+  }, [tipo, categories]);
+
+  const activeMeses = pagoModo === 'msi' && tipo === 'Egreso'
+    ? (mesesModo === 'otro' ? Math.max(2, Math.min(60, parseInt(customMeses, 10) || 2)) : Number(mesesModo))
+    : 0;
+
+  const msiPreviewList = useMemo(() => {
+    if (!activeMeses) return [];
+    return schedule({ fecha: fecha || isoDate(TODAY), metodo, meses: activeMeses, monto: parseFloat(monto) || 0 }, methods);
+  }, [activeMeses, fecha, metodo, monto, methods]);
+
+  // Flujo con Enter
+  function handleFormKeyDown(e) {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.ctrlKey || e.metaKey) { e.preventDefault(); regFormRef.current?.requestSubmit(); return; }
+    const t = e.target;
+    const step = t.dataset.step;
+    if (t.id === 'btnSave' || step === undefined) return;
+    e.preventDefault();
+    const nextStep = Number(step) + 1;
+    const form = regFormRef.current;
+    for (let s = nextStep; s <= 10; s++) {
+      const els = [...form.querySelectorAll(`[data-step="${s}"]`)].filter(el => el.offsetWidth || el.offsetHeight);
+      if (!els.length) continue;
+      const target = els.find(x => x.getAttribute('aria-checked') === 'true') || els[0];
+      target.focus();
+      if (target.tagName === 'INPUT' && target.type !== 'date') { try { target.select(); } catch (_) {} }
+      return;
+    }
+    form.querySelector('#btnSave')?.focus();
+  }
+
+  function handleTicketSelect(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k);
+      c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const dataUrl = c.toDataURL('image/jpeg', (config.quality || 70) / 100);
+      setTicketFile({
+        name: file.name,
+        origKb: Math.round(file.size / 1024),
+        compKb: Math.round((dataUrl.length * 3) / 4 / 1024),
+        w: c.width,
+        h: c.height,
+        dataUrl,
+      });
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => toast('No se pudo leer la imagen', 'err');
+    img.src = url;
+  }
+
+  async function handleRegisterSubmit(e) {
+    e.preventDefault();
+    const valMonto = parseFloat(monto);
+    const valConcepto = concepto.trim();
+    const b1 = !(valMonto > 0), b2 = !valConcepto;
+    setFormErr({ monto: b1, concepto: b2 });
+    if (b1 || b2) return;
+
+    const newMov = {
+      fecha: fecha || isoDate(TODAY),
+      tipo,
+      cat,
+      concepto: valConcepto,
+      pres: parseFloat(pres) || valMonto,
+      monto: valMonto,
+      meses: activeMeses,
+      metodo,
+      origen: ticketFile ? 'Ticket' : 'Manual',
+    };
+
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, {
+          action: 'saveMovement',
+          movement: newMov,
+          ticketBase64: ticketFile?.dataUrl || '',
+          driveConfig: { root: config.driveRoot, tickets: config.driveTickets },
+        });
+        applyRemoteData(res);
+        toast(`✓ ${res.id} guardado en Google Sheets${activeMeses ? ` · ${activeMeses} MSI` : ''}`);
+      } catch (err) {
+        toast(`Error al guardar: ${err.message}`, 'err');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      const next = [...movs, { ...newMov, _s: Date.now(), ticketUrl: ticketFile ? ticketFile.dataUrl : '' }]
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(next);
+      toast(`✓ Guardado en modo local${activeMeses ? ` · ${activeMeses} MSI` : ''}`);
+    }
+
+    setMonto(''); setConcepto(''); setPres(''); setTicketFile(null);
+    if (ticketInputRef.current) ticketInputRef.current.value = '';
+    setPagoModo('contado'); setFecha(isoDate(TODAY));
+  }
+
+  // Estado de cuenta
+  function startStatementReview(rows, fname) {
+    setImpFile(fname);
+    const created = rows.map(([f, desc, amt], i) => {
+      const pago = amt < 0 && /pago|abono|gracias|pymt/i.test(desc);
+      const t = amt < 0 ? 'Ingreso' : 'Egreso';
+      const m = Math.abs(amt);
+      const mm = desc.match(/\b(\d{1,2})\s*MSI\b|\bMSI\s*(\d{1,2})\b/i);
+      const msi = mm ? +(mm[1] || mm[2]) : 0;
+      const dup = movs.find(x => x.fecha === f && Math.abs(x.monto - m) < 0.01);
+      return {
+        i, fecha: f, desc, concepto: cleanConcept(desc), tipo: t,
+        cat: t === 'Ingreso' ? 'Otros' : suggestCat(desc, movs),
+        monto: m, meses: MSI_ALL.includes(msi) ? msi : 0, msiDetect: msi,
+        metodo: impMetodo, pago, dup: dup?.id || null, inc: !pago && !dup,
+      };
+    });
+    setDrafts(created);
+  }
+
+  async function handleImportSave() {
+    const sel = drafts.filter(d => d.inc && d.monto > 0);
+    if (!sel.length) return;
+    const payload = sel.map(d => ({
+      fecha: d.fecha, tipo: d.tipo, cat: d.cat, concepto: d.concepto,
+      pres: d.monto, monto: d.monto, meses: d.tipo === 'Egreso' ? d.meses : 0,
+      metodo: d.metodo, origen: 'Estado de cuenta',
+    }));
+
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, { action: 'importBatch', movements: payload });
+        applyRemoteData(res);
+        toast(`✓ ${sel.length} movimientos importados a Google Sheets`);
+      } catch (err) {
+        toast(`Error al importar: ${err.message}`, 'err');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      const merged = [...movs, ...payload.map((p, idx) => ({ ...p, _s: Date.now() + idx, ticketUrl: '' }))]
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(merged);
+      toast(`✓ ${sel.length} movimientos importados (modo local)`);
+    }
+    setDrafts([]); setImpFile('');
+    setFx(f => ({ ...f, origen: 'Estado de cuenta' }));
+    setTab('movimientos');
+  }
+
+  // Movimientos filtrados
+  const yearsList = useMemo(() => [...new Set(movs.map(m => +m.fecha.slice(0, 4)))].sort(), [movs]);
+  const filteredMovs = useMemo(() => {
+    const q = mSearch.trim().toLowerCase();
+    let list = movs.filter(x => {
+      const d = parseIso(x.fecha);
+      return (fx.anio === 'Todos' || d.getFullYear() === +fx.anio)
+        && (fx.mes === 'Todos' || d.getMonth() === +fx.mes)
+        && (fx.tipo === 'Todos' || x.tipo === fx.tipo)
+        && (fx.cat === 'Todas' || x.cat === fx.cat)
+        && (fx.metodo === 'Todos' || x.metodo === fx.metodo)
+        && (fx.origen === 'Todos' || x.origen === fx.origen)
+        && (!q || [x.id, x.concepto, x.cat].join(' ').toLowerCase().includes(q));
+    });
+    if (fx.orden === 'asc') list = [...list].reverse();
+    if (fx.orden === 'monto') list = [...list].sort((a, b) => b.monto - a.monto);
+    return list;
+  }, [movs, mSearch, fx]);
+
+  const activeFilterCount = [fx.anio !== 'Todos', fx.mes !== 'Todos', fx.tipo !== 'Todos', fx.cat !== 'Todas', fx.metodo !== 'Todos', fx.origen !== 'Todos'].filter(Boolean).length;
+
+  async function handleSaveEdit(e) {
+    e.preventDefault();
+    if (!editing) return;
+    const updated = { ...editing, meses: editing.tipo === 'Ingreso' ? 0 : Number(editing.meses) || 0, pres: Number(editing.pres) || 0, monto: Number(editing.monto) || 0 };
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, { action: 'updateMovement', movement: updated });
+        applyRemoteData(res);
+        toast(`✓ ${res.id} actualizado en Google Sheets`);
+      } catch (err) {
+        toast(err.message, 'err');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      const next = movs.map(m => m.id === updated.id ? updated : m)
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(next);
+      toast('✓ Movimiento actualizado');
+    }
+    setEditing(null);
+  }
+
+  async function handleDeleteEdit() {
+    if (!editing) return;
+    if (!confirmDel) { setConfirmDel(true); return; }
+    const id = editing.id;
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, { action: 'deleteMovement', id });
+        applyRemoteData(res);
+        toast(`${id} eliminado · IDs recalculados`, 'info');
+      } catch (err) {
+        toast(err.message, 'err');
+        setBusy(false);
+        return;
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      const next = movs.filter(m => m.id !== id)
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(next);
+      toast(`${id} eliminado`, 'info');
+    }
+    setEditing(null);
+    setConfirmDel(false);
+  }
+
+  async function openTicketViewer(m) {
+    if (!m.ticketUrl) return;
+    if (m.ticketUrl.startsWith('data:')) {
+      setTicketModal({ mov: m, dataUrl: m.ticketUrl, loading: false });
+      return;
+    }
+    if (config.scriptUrl) {
+      setTicketModal({ mov: m, dataUrl: '', loading: true });
+      try {
+        const res = await callAppsScript(config, { action: 'getTicket', url: m.ticketUrl });
+        setTicketModal({ mov: m, dataUrl: res.dataUrl, loading: false });
+      } catch (err) {
+        setTicketModal({ mov: m, dataUrl: '', loading: false, error: err.message });
+      }
+    } else {
+      setTicketModal({ mov: m, dataUrl: '', loading: false });
+    }
+  }
+
+  async function handleSaveMethods(newMethods) {
+    setMethods(newMethods);
+    if (!newMethods.some(m => m.n === metodo)) setMetodo(newMethods[0]?.n || 'NU');
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, { action: 'saveMethods', methods: newMethods });
+        applyRemoteData(res);
+        toast('✓ Bancos y colores guardados en Google Sheets');
+      } catch (err) {
+        toast(`Error al guardar bancos: ${err.message}`, 'err');
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      toast('✓ Bancos guardados localmente');
+    }
+  }
+
+  function exportCsv() {
+    const escCsv = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const head = ['Indice','Fecha','Tipo','Categoria','Concepto','Presupuesto','Monto','Num_meses','Metodo_pago','Ticket_URL','Origen'];
+    const rows = movs.map(m => [m.id, m.fecha, m.tipo, m.cat, m.concepto, m.pres, m.monto, m.meses, m.metodo, m.ticketUrl || '', m.origen].map(escCsv).join(','));
+    const blob = new Blob(['\ufeff' + [head.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `presupuestos_respaldo_${isoDate(TODAY)}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast('✓ Respaldo CSV descargado');
+  }
+
+  // Resumen del mes actual en sidebar de Registrar
+  const curMonthStats = useMemo(() => {
+    const y = TODAY.getFullYear(), mo = TODAY.getMonth();
+    const M = movs.filter(m => { const d = parseIso(m.fecha); return d.getFullYear() === y && d.getMonth() === mo; });
+    const i = sum(M.filter(m => m.tipo === 'Ingreso'), m => m.monto);
+    const e = sum(M.filter(m => m.tipo === 'Egreso'), m => m.monto);
+    return { title: `${MESES[mo]} ${y}`, i, e, bal: i - e };
+  }, [movs]);
+
+  if (!unlocked) {
+    return (
+      <div ref={appRef} className="app flex items-center justify-center p-4">
+        <form onSubmit={e => {
+          e.preventDefault();
+          if (pinAttempt === config.pin) { setUnlocked(true); setPinAttempt(''); }
+          else toast('PIN incorrecto', 'err');
+        }} className="card p-6 w-full max-w-xs space-y-4 text-center">
+          <div className="w-12 h-12 rounded-2xl mx-auto grid place-items-center font-bold text-xl" style={{ background: 'var(--primary)', color: 'var(--on-primary)' }}>$</div>
+          <h1 className="font-semibold text-lg">Presupuestos Personales</h1>
+          <p className="text-xs muted">Ingresa tu PIN para continuar</p>
+          <input type="password" inputMode="numeric" maxLength={6} value={pinAttempt} autoFocus
+            onChange={e => setPinAttempt(e.target.value)} placeholder="PIN" className="field num text-center text-xl tracking-widest" />
+          <button type="submit" className="btn btn-primary w-full">Entrar</button>
+        </form>
+      </div>
+    );
+  }
+
+  const currentTabObj = TABS.find(t => t.id === tab);
+
+  return (
+    <div ref={appRef} className="app antialiased">
+      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 btn-primary btn">Saltar al contenido</a>
+
+      <div className="md:flex">
+        {/* Sidebar escritorio */}
+        <aside className="hidden md:flex md:flex-col w-60 shrink-0 sticky top-0 self-start h-screen p-4 gap-1" style={{ background: 'var(--bar)', borderRight: '1px solid var(--line)' }}>
+          <div className="flex items-center gap-3 px-2 pb-5">
+            <div className="w-10 h-10 rounded-xl grid place-items-center font-bold text-lg" style={{ background: 'var(--primary)', color: 'var(--on-primary)' }} aria-hidden="true">$</div>
+            <div><p className="font-semibold leading-tight">Presupuestos</p><p className="text-xs muted">Personales</p></div>
+          </div>
+          <nav aria-label="Navegación principal" className="flex flex-col gap-1">
+            {TABS.map(t => (
+              <button key={t.id} type="button" onClick={() => setTab(t.id)}
+                aria-current={tab === t.id ? 'page' : undefined}
+                className="nav-item flex items-center gap-3 px-3 min-h-[44px] rounded-lg text-left">
+                <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: ICON[t.id] }} />
+                {t.long}
+              </button>
+            ))}
+          </nav>
+          <div className="mt-auto card p-3 text-xs muted">
+            {connStatus.connected ? '✓ Conectado a Google Sheets' : 'Modo local · configura tu Sheet en Configuración'}
+          </div>
+        </aside>
+
+        <div className="flex-1 min-w-0">
+          {/* Barra superior sólida */}
+          <header className="sticky top-0 z-30 px-4 md:px-8 py-3 flex items-center justify-between gap-3" style={{ background: 'var(--bar)', borderBottom: '1px solid var(--line)' }}>
+            <div className="min-w-0">
+              <p className="text-xs muted md:hidden">Presupuestos Personales</p>
+              <h1 className="text-lg md:text-xl font-semibold truncate">{currentTabObj?.long}</h1>
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => setTab('conexion')} title={connStatus.message}
+                aria-label={`Estado de conexión: ${busy ? 'Sincronizando' : connStatus.connected ? 'Conectado a Google Sheets' : 'Modo local'}. Abrir configuración`}
+                className={`badge cursor-pointer min-h-[28px] px-2.5 ${busy ? 'b-sand' : connStatus.connected ? 'b-ok' : 'b-sand'}`}>
+                <i className={`w-2 h-2 rounded-full inline-block ${busy ? 'animate-pulse' : ''}`}
+                  style={{ background: busy ? 'var(--sand)' : connStatus.connected ? 'var(--ok)' : 'var(--red)' }} aria-hidden="true" />
+                <span>{busy ? 'Sincronizando…' : connStatus.connected ? 'Conectado' : 'Modo local'}</span>
+              </button>
+              <span className="badge b-pri hidden sm:inline-flex">Hoy · {fdt(TODAY)}</span>
+            </div>
+          </header>
+
+          <main id="main" tabIndex={-1} className="pb-28 md:pb-10 px-4 md:px-8 py-5">
+            {/* ============ REGISTRAR ============ */}
+            {tab === 'registrar' && (
+              <div>
+                <div role="tablist" aria-label="Forma de registro" className="flex gap-1 p-1 rounded-xl mb-5 max-w-md" style={{ background: 'var(--surface-2)' }}>
+                  <button role="tab" aria-selected={regSubTab === 'manual'} onClick={() => setRegSubTab('manual')} className="tabbtn flex-1">Registro rápido</button>
+                  <button role="tab" aria-selected={regSubTab === 'import'} onClick={() => setRegSubTab('import')} className="tabbtn flex-1">Estado de cuenta</button>
+                </div>
+
+                {regSubTab === 'manual' ? (
+                  <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-6">
+                    <form ref={regFormRef} onSubmit={handleRegisterSubmit} onKeyDown={handleFormKeyDown} className="space-y-5 min-w-0 w-full max-w-2xl" noValidate>
+                      <div role="radiogroup" aria-label="Tipo de movimiento" className="grid grid-cols-2 gap-1 p-1 rounded-xl" style={{ background: 'var(--surface-2)' }}>
+                        {['Egreso', 'Ingreso'].map(t => (
+                          <button key={t} type="button" role="radio" data-value={t} data-step="0" aria-checked={tipo === t}
+                            onClick={() => setTipo(t)} className="seg">
+                            {t === 'Egreso' ? '− Egreso' : '+ Ingreso'}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="card p-4 text-center">
+                        <label htmlFor="fMonto" className="text-sm muted">Monto</label>
+                        <div className="flex items-center justify-center gap-1 mt-1">
+                          <span className="text-3xl font-semibold muted" aria-hidden="true">$</span>
+                          <input id="fMonto" data-step="1" type="number" inputMode="decimal" step="0.01" min="0" placeholder="0.00"
+                            value={monto} onChange={e => { setMonto(e.target.value); setFormErr(f => ({ ...f, monto: false })); }}
+                            aria-invalid={formErr.monto} className="no-spin num w-full max-w-[260px] bg-transparent text-4xl font-semibold text-center rounded-lg" style={{ color: 'var(--text)' }} />
+                        </div>
+                        {formErr.monto && <p className="text-sm t-neg mt-1" role="alert">Escribe un monto mayor a 0.</p>}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label htmlFor="fFecha" className="block text-sm mb-1.5">Fecha</label>
+                          <div className="flex gap-2">
+                            <input id="fFecha" data-step="2" type="date" value={fecha} onChange={e => setFecha(e.target.value)} className="field flex-1 min-w-0" />
+                            <button type="button" onClick={() => setFecha(isoDate(TODAY))} className="btn">Hoy</button>
+                          </div>
+                          {fecha !== isoDate(TODAY) && (
+                            <p className="text-xs t-warn mt-1">Fecha distinta · volverá a hoy después de guardar</p>
+                          )}
+                        </div>
+                        <div>
+                          <label htmlFor="fCat" className="block text-sm mb-1.5">Categoría</label>
+                          <select id="fCat" data-step="3" value={cat} onChange={e => setCat(e.target.value)} className="field">
+                            {(categories[tipo] || []).map(c => <option key={c}>{c}</option>)}
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label htmlFor="fConcepto" className="block text-sm mb-1.5">Concepto</label>
+                          <input id="fConcepto" data-step="4" list="conceptList" value={concepto}
+                            onChange={e => { setConcepto(e.target.value); setFormErr(f => ({ ...f, concepto: false })); }}
+                            placeholder="Ej. Uber, Farmacia, Steam…" aria-invalid={formErr.concepto} className="field" autoComplete="off" />
+                          <datalist id="conceptList">
+                            {[...new Set(movs.filter(m => m.tipo === tipo).map(m => m.concepto))].map(c => <option key={c} value={c} />)}
+                          </datalist>
+                          {formErr.concepto && <p className="text-xs t-neg mt-1" role="alert">Escribe un concepto.</p>}
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label htmlFor="fPres" className="block text-sm mb-1.5">Presupuesto</label>
+                          <div className="flex gap-2">
+                            <input id="fPres" data-step="5" type="number" inputMode="decimal" step="0.01" min="0"
+                              value={pres} onChange={e => setPres(e.target.value)} placeholder="Igual al monto si lo dejas vacío" className="field num flex-1 min-w-0" />
+                            <button type="button" onClick={() => setPres(monto)} className="btn">= Monto</button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div>
+                        <p className="text-sm mb-2">Método de pago</p>
+                        <div role="radiogroup" aria-label="Método de pago" className="flex flex-wrap gap-2">
+                          {methods.map(m => (
+                            <button key={m.n} type="button" role="radio" data-step="6" aria-checked={metodo === m.n}
+                              onClick={() => setMetodo(m.n)} className="chip">{m.n}</button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {tipo === 'Egreso' && (
+                        <div className="card p-4 space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="font-medium">Forma de pago</p>
+                              <p className="text-xs muted">Las compras a meses generan sus mensualidades según el día de corte</p>
+                            </div>
+                            <div role="radiogroup" aria-label="Forma de pago" className="grid grid-cols-2 gap-1 p-1 rounded-full w-full sm:w-auto" style={{ background: 'var(--surface-2)' }}>
+                              {[['contado', 'De contado'], ['msi', 'A meses (MSI)']].map(([v, lbl]) => (
+                                <button key={v} type="button" role="radio" data-step="7" aria-checked={pagoModo === v}
+                                  onClick={() => setPagoModo(v)} className="chip">{lbl}</button>
+                              ))}
+                            </div>
+                          </div>
+                          {pagoModo === 'msi' && (
+                            <div className="space-y-3">
+                              <p className="text-sm">Número de meses</p>
+                              <div role="radiogroup" aria-label="Número de meses" className="flex flex-wrap gap-2">
+                                {MSI_STATIC.map(n => (
+                                  <button key={n} type="button" role="radio" data-step="8" aria-checked={mesesModo === String(n)}
+                                    onClick={() => setMesesModo(String(n))} className="chip">{n} meses</button>
+                                ))}
+                                <button type="button" role="radio" data-step="8" aria-checked={mesesModo === 'otro'}
+                                  onClick={() => setMesesModo('otro')} className="chip">Otro</button>
+                              </div>
+                              {mesesModo === 'otro' && (
+                                <div className="flex items-center gap-3">
+                                  <label htmlFor="fMesesCustom" className="text-sm muted whitespace-nowrap">Meses personalizados</label>
+                                  <input id="fMesesCustom" data-step="8" type="number" inputMode="numeric" min={2} max={60}
+                                    value={customMeses} onChange={e => setCustomMeses(e.target.value)} className="field num w-28" />
+                                </div>
+                              )}
+                              {msiPreviewList.length > 0 && (
+                                <div className="rounded-xl p-3 text-sm space-y-1" style={{ background: 'rgba(133,206,209,.12)', border: '1px solid rgba(133,206,209,.4)' }}>
+                                  <div className="flex justify-between gap-3"><span className="muted">Cuota mensual</span><strong className="num t-pri">{money((parseFloat(monto) || 0) / activeMeses)}</strong></div>
+                                  <div className="flex justify-between gap-3"><span className="muted">Primer pago</span><strong>{fdt(msiPreviewList[0].fecha)}</strong></div>
+                                  <div className="flex justify-between gap-3"><span className="muted">Último pago</span><strong>{fdt(msiPreviewList[msiPreviewList.length - 1].fecha)}</strong></div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="card p-4" style={{ borderStyle: 'dashed' }}>
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-medium">Foto del ticket <span className="text-xs muted">(opcional)</span></p>
+                            <p className="text-xs muted">Se comprime antes de subirse a Drive › {config.driveRoot} › {config.driveTickets}</p>
+                          </div>
+                          <button type="button" data-step="9" onClick={() => ticketInputRef.current?.click()} className="btn">📷 Tomar o elegir foto</button>
+                        </div>
+                        <input ref={ticketInputRef} type="file" accept="image/*" capture="environment" onChange={handleTicketSelect} className="sr-only" />
+                        {ticketFile && (
+                          <div className="mt-3 flex items-center gap-3">
+                            <img src={ticketFile.dataUrl} alt="Vista previa del ticket" className="w-16 h-16 object-cover rounded-lg" style={{ border: '1px solid var(--line)' }} />
+                            <div className="text-xs flex-1 min-w-0">
+                              <p className="font-medium truncate">{ticketFile.name}</p>
+                              <p className="muted">{ticketFile.origKb} KB → <strong className="t-ok">{ticketFile.compKb} KB</strong> ({ticketFile.w}×{ticketFile.h})</p>
+                            </div>
+                            <button type="button" onClick={() => setTicketFile(null)} className="btn">Quitar</button>
+                          </div>
+                        )}
+                      </div>
+
+                      <button id="btnSave" type="submit" disabled={busy} className="btn btn-primary w-full" style={{ minHeight: 54, fontSize: 16 }}>
+                        {busy ? 'Guardando…' : 'Guardar movimiento'}
+                      </button>
+                    </form>
+
+                    <aside className="space-y-4 min-w-0">
+                      <div className="card p-4">
+                        <h2 className="font-semibold mb-3">{curMonthStats.title}</h2>
+                        <dl className="space-y-2 text-sm">
+                          <div className="flex justify-between"><dt className="muted">Ingresos</dt><dd className="num t-ok">{money(curMonthStats.i)}</dd></div>
+                          <div className="flex justify-between"><dt className="muted">Egresos</dt><dd className="num t-neg">{money(curMonthStats.e)}</dd></div>
+                          <div className="flex justify-between pt-2" style={{ borderTop: '1px solid var(--line)' }}>
+                            <dt>Balance</dt><dd className={`num font-semibold ${curMonthStats.bal < 0 ? 't-neg' : 't-pri'}`}>{money(curMonthStats.bal)}</dd>
+                          </div>
+                        </dl>
+                        <div className="h-2.5 mt-3 rounded-full overflow-hidden" style={{ background: 'var(--surface-2)' }}>
+                          <div className="h-full rounded-full" style={{ width: `${curMonthStats.i ? Math.min(100, (curMonthStats.e / curMonthStats.i) * 100) : 0}%`, background: curMonthStats.e > curMonthStats.i ? 'var(--red)' : 'var(--primary)' }} />
+                        </div>
+                      </div>
+                      <div className="card p-4">
+                        <h2 className="font-semibold mb-2">Últimos registros</h2>
+                        <ul className="space-y-1">
+                          {movs.slice(0, 5).map(m => (
+                            <li key={m.id}>
+                              <button type="button" onClick={() => { setEditing(m); setConfirmDel(false); }}
+                                className="w-full text-left flex items-center gap-3 p-2 rounded-lg min-h-[44px] hover:bg-[rgba(133,206,209,.08)]">
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate">{m.concepto}</span>
+                                  <span className="block text-xs muted">{m.id} · {fdate(m.fecha)}</span>
+                                </span>
+                                <span className={`num text-sm whitespace-nowrap ${m.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
+                                  {m.tipo === 'Ingreso' ? '+' : '−'}{money(m.monto)}
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </aside>
+                  </div>
+                ) : (
+                  <div className="max-w-5xl">
+                    {!drafts.length ? (
+                      <div className="card p-5 space-y-4 max-w-2xl">
+                        <h2 className="font-semibold text-lg">Importar estado de cuenta</h2>
+                        <p className="text-sm muted">Cada compra detectada se convierte en un ticket borrador editable antes de guardarse. Al guardar se registra <strong style={{ color: 'var(--text)' }}>solo el total de cada compra</strong>.</p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label htmlFor="impMetodo" className="block text-sm mb-1.5">Tarjeta o cuenta</label>
+                            <select id="impMetodo" value={impMetodo} onChange={e => setImpMetodo(e.target.value)} className="field">
+                              {methods.filter(m => m.n !== 'Efectivo').map(m => <option key={m.n}>{m.n}</option>)}
+                            </select>
+                          </div>
+                          <div>
+                            <label htmlFor="impFile" className="block text-sm mb-1.5">Archivo CSV</label>
+                            <input id="impFile" type="file" accept=".csv" className="field" onChange={async e => {
+                              const f = e.target.files?.[0]; if (!f) return;
+                              const rows = parseCSVStatement(await f.text());
+                              if (!rows.length) return toast('No encontré movimientos en el CSV (necesita fecha, descripción y monto).', 'err');
+                              startStatementReview(rows, f.name);
+                            }} />
+                          </div>
+                        </div>
+                        <button type="button" onClick={() => startStatementReview(SAMPLE_STATEMENT, 'estado_cuenta_ejemplo.csv')} className="btn">
+                          Probar con estado de cuenta de ejemplo
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        <div className="card p-4 flex flex-wrap items-center justify-between gap-3">
+                          <div>
+                            <h2 className="font-semibold">{impFile} · {impMetodo}</h2>
+                            <p className="text-xs muted">{drafts.length} movimientos detectados</p>
+                          </div>
+                          <div className="flex gap-2">
+                            <button type="button" className="btn" onClick={() => { const all = drafts.every(d => d.inc); setDrafts(drafts.map(d => ({ ...d, inc: !all }))); }}>
+                              {drafts.every(d => d.inc) ? 'Quitar selección' : 'Seleccionar todo'}
+                            </button>
+                            <button type="button" className="btn" onClick={() => setDrafts([])}>Cancelar</button>
+                          </div>
+                        </div>
+                        <ul className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                          {drafts.map((d, idx) => (
+                            <li key={d.i} className={`card p-3 sm:p-4 space-y-3 ${d.inc ? '' : 'opacity-60'}`}>
+                              <div className="flex items-start gap-3">
+                                <input type="checkbox" checked={d.inc} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, inc: e.target.checked } : x))} className="w-6 h-6 mt-0.5 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <p className="font-medium truncate">{d.concepto}</p>
+                                  <p className="text-xs muted truncate">Ticket {idx + 1} · {fdate(d.fecha)} · “{d.desc}”</p>
+                                </div>
+                                <p className={`num font-semibold whitespace-nowrap ${d.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
+                                  {d.tipo === 'Ingreso' ? '+' : '−'}{money(d.monto)}
+                                </p>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <select value={d.cat} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, cat: e.target.value } : x))} className="field">
+                                  {(categories[d.tipo] || []).map(c => <option key={c}>{c}</option>)}
+                                </select>
+                                <select value={d.meses} disabled={d.tipo === 'Ingreso'} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, meses: +e.target.value } : x))} className="field">
+                                  <option value={0}>De contado</option>
+                                  {MSI_ALL.map(n => <option key={n} value={n}>{n} meses sin intereses</option>)}
+                                </select>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="sticky bottom-[76px] md:bottom-4 z-20 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-lg" style={{ background: 'var(--bar)', border: '1px solid var(--line)' }}>
+                          <p className="text-sm"><strong>{drafts.filter(d => d.inc).length}</strong> de {drafts.length} tickets seleccionados</p>
+                          <button type="button" disabled={busy || !drafts.some(d => d.inc)} onClick={handleImportSave} className="btn btn-primary">
+                            Guardar seleccionados
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ============ MOVIMIENTOS ============ */}
+            {tab === 'movimientos' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap gap-3">
+                  <div className="flex-1 min-w-[220px]">
+                    <input type="search" value={mSearch} onChange={e => setMSearch(e.target.value)} placeholder="Buscar concepto, categoría o MOV-#" className="field" />
+                  </div>
+                  <div className="flex gap-3">
+                    <button type="button" onClick={() => setShowFilters(s => !s)} className="btn">
+                      Filtros {activeFilterCount > 0 && <span className="badge b-pri">{activeFilterCount}</span>}
+                    </button>
+                    <button type="button" onClick={() => { setTab('registrar'); setRegSubTab('import'); }} className="btn">
+                      ⇪ <span className="hidden sm:inline">Importar estado de cuenta</span><span className="sm:hidden">Importar</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showFilters && (
+                  <div className="card p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-4">
+                    <div><label className="block text-xs muted mb-1.5">Año</label>
+                      <select value={fx.anio} onChange={e => setFx({ ...fx, anio: e.target.value })} className="field">
+                        <option>Todos</option>{yearsList.map(y => <option key={y}>{y}</option>)}
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Mes</label>
+                      <select value={fx.mes} onChange={e => setFx({ ...fx, mes: e.target.value })} className="field">
+                        <option value="Todos">Todos</option>{MESES.map((m, i) => <option key={m} value={String(i)}>{m}</option>)}
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Tipo</label>
+                      <select value={fx.tipo} onChange={e => setFx({ ...fx, tipo: e.target.value })} className="field">
+                        <option>Todos</option><option>Egreso</option><option>Ingreso</option>
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Categoría</label>
+                      <select value={fx.cat} onChange={e => setFx({ ...fx, cat: e.target.value })} className="field">
+                        <option>Todas</option>{[...(categories.Egreso || []), ...(categories.Ingreso || [])].map(c => <option key={c}>{c}</option>)}
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Método</label>
+                      <select value={fx.metodo} onChange={e => setFx({ ...fx, metodo: e.target.value })} className="field">
+                        <option>Todos</option>{methods.map(m => <option key={m.n}>{m.n}</option>)}
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Origen</label>
+                      <select value={fx.origen} onChange={e => setFx({ ...fx, origen: e.target.value })} className="field">
+                        <option>Todos</option><option>Manual</option><option>Ticket</option><option>Estado de cuenta</option>
+                      </select></div>
+                    <div><label className="block text-xs muted mb-1.5">Ordenar</label>
+                      <select value={fx.orden} onChange={e => setFx({ ...fx, orden: e.target.value })} className="field">
+                        <option value="desc">Más reciente</option><option value="asc">Más antiguo</option><option value="monto">Mayor monto</option>
+                      </select></div>
+                    <button type="button" onClick={() => { setFx({ anio: 'Todos', mes: 'Todos', tipo: 'Todos', cat: 'Todas', metodo: 'Todos', origen: 'Todos', orden: 'desc' }); setMSearch(''); }} className="btn col-span-full">
+                      Limpiar filtros
+                    </button>
+                  </div>
+                )}
+
+                <p className="text-sm muted">
+                  {filteredMovs.length} movimientos · <span className="t-ok">+{money(sum(filteredMovs.filter(x => x.tipo === 'Ingreso'), x => x.monto))}</span> · <span className="t-neg">−{money(sum(filteredMovs.filter(x => x.tipo === 'Egreso'), x => x.monto))}</span>
+                </p>
+
+                <div className="hidden lg:block card overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead style={{ background: 'var(--bar)', color: 'var(--text)', borderBottom: '2px solid var(--primary)' }}>
+                        <tr className="text-left text-xs uppercase tracking-wider">
+                          <th className="px-3 py-2.5">ID</th><th className="px-3 py-2.5">Fecha</th><th className="px-3 py-2.5">Tipo</th>
+                          <th className="px-3 py-2.5">Categoría</th><th className="px-3 py-2.5">Concepto</th><th className="px-3 py-2.5 text-right">Presupuesto</th>
+                          <th className="px-3 py-2.5 text-right">Monto</th><th className="px-3 py-2.5">MSI</th><th className="px-3 py-2.5">Método</th>
+                          <th className="px-3 py-2.5">Origen</th><th className="px-3 py-2.5">Ticket</th><th className="px-3 py-2.5"><span className="sr-only">Acciones</span></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredMovs.map((x, i) => (
+                          <tr key={x.id} style={i % 2 ? { background: 'var(--surface-2)' } : undefined}>
+                            <td className="px-3 py-1.5 font-mono text-xs">{x.id}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{fdate(x.fecha)}</td>
+                            <td className="px-3 py-1.5">{x.tipo}</td>
+                            <td className="px-3 py-1.5">{x.cat}</td>
+                            <td className="px-3 py-1.5 max-w-[220px] truncate" title={x.concepto}>{x.concepto}</td>
+                            <td className="px-3 py-1.5 text-right num muted">{money(x.pres)}</td>
+                            <td className={`px-3 py-1.5 text-right num whitespace-nowrap ${x.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
+                              {x.tipo === 'Ingreso' ? '+' : '−'}{money(x.monto)}
+                            </td>
+                            <td className="px-3 py-1.5">{x.meses ? <span className="badge b-pri">{x.meses}m</span> : <span className="muted">—</span>}</td>
+                            <td className="px-3 py-1.5 whitespace-nowrap">{x.metodo}</td>
+                            <td className="px-3 py-1.5">{origenBadge(x.origen)}</td>
+                            <td className="px-3 py-1.5">{x.ticketUrl ? <button type="button" onClick={() => openTicketViewer(x)} className="btn w-11 px-0">🧾</button> : <span className="muted">—</span>}</td>
+                            <td className="px-3 py-1.5"><button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn">Editar</button></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <ul className="lg:hidden space-y-2">
+                  {filteredMovs.map(x => (
+                    <li key={x.id} className="card p-3 flex items-center gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs muted">
+                          <span className="font-mono">{x.id}</span><span>{fdate(x.fecha)}</span>
+                          {x.meses > 0 && <span className="badge b-pri">{x.meses} MSI</span>}
+                        </div>
+                        <p className="font-medium truncate mt-0.5">{x.concepto}</p>
+                        <p className="text-xs muted truncate">{x.cat} · {x.metodo}</p>
+                      </div>
+                      <div className={`text-right num font-semibold whitespace-nowrap ${x.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
+                        {x.tipo === 'Ingreso' ? '+' : '−'}{money(x.monto)}
+                      </div>
+                      <div className="flex flex-col gap-1 shrink-0">
+                        {x.ticketUrl && <button type="button" onClick={() => openTicketViewer(x)} className="btn w-11 px-0">🧾</button>}
+                        <button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn w-11 px-0">✎</button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {tab === 'general' && <DashboardGeneral movs={movs} categories={categories} methods={methods} palette={palette} onTip={handleTip} />}
+            {tab === 'msi' && <DashboardMsi movs={movs} categories={categories} methods={methods} palette={palette} onTip={handleTip} active={tab === 'msi'} />}
+            {tab === 'conexion' && (
+              <ConfigTab
+                config={config} setConfig={setConfig} connStatus={connStatus}
+                onTestConnection={testConnection} onSync={syncFromSheet} busy={busy}
+                themeState={themeState} setThemeState={setThemeState}
+                methods={methods} onSaveMethods={handleSaveMethods}
+                movs={movs} msiRowsCount={msiRowsCount}
+                onExportCsv={exportCsv}
+                onResetDemo={() => { setMovs(buildDemoMovements()); toast('Datos de ejemplo restaurados', 'info'); }}
+                toast={toast}
+              />
+            )}
+          </main>
+        </div>
+      </div>
+
+      {/* Barra inferior móvil */}
+      <nav aria-label="Navegación principal" className="md:hidden fixed bottom-0 inset-x-0 z-30 grid grid-cols-5 pb-safe" style={{ background: 'var(--bar)', borderTop: '1px solid var(--line)' }}>
+        {TABS.map(t => (
+          <button key={t.id} type="button" onClick={() => setTab(t.id)}
+            aria-current={tab === t.id ? 'page' : undefined}
+            className="nav-item flex flex-col items-center justify-center gap-1 min-h-[62px] text-xs">
+            <svg className="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
+              dangerouslySetInnerHTML={{ __html: ICON[t.id] }} />
+            {t.short}
+          </button>
+        ))}
+      </nav>
+
+      {/* Tooltip */}
+      {tip && (
+        <div className="fixed z-[60] pointer-events-none px-3 py-2 rounded-lg text-xs shadow-lg leading-5"
+          style={{ background: '#F5F1E3', color: '#2B2818', maxWidth: 240, left: Math.min(tip.x + 14, window.innerWidth - 250), top: Math.max(8, tip.y - 60) }}>
+          {tip.text.split('|').map((s, i) => <div key={i} className={i === 0 ? 'font-bold' : ''}>{s}</div>)}
+        </div>
+      )}
+
+      {/* Toast */}
+      {toastState.visible && (
+        <div role="status" aria-live="polite" className="fixed left-1/2 -translate-x-1/2 bottom-24 md:bottom-6 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-semibold max-w-[92vw]"
+          style={{ background: toastState.kind === 'err' ? 'var(--red)' : toastState.kind === 'info' ? 'var(--primary)' : 'var(--ok)', color: '#1F1D14' }}>
+          {toastState.msg}
+        </div>
+      )}
+
+      {/* Modal Editar */}
+      {editing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(24,22,13,.78)' }} onClick={() => setEditing(null)}>
+          <form onSubmit={handleSaveEdit} onClick={e => e.stopPropagation()} className="card w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div><h2 className="font-semibold text-lg">Editar {editing.id}</h2><div className="mt-1">{origenBadge(editing.origen)}</div></div>
+              <button type="button" onClick={() => setEditing(null)} className="btn w-11 px-0">✕</button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div><label className="block text-xs muted mb-1">Fecha</label><input type="date" value={editing.fecha} onChange={e => setEditing({ ...editing, fecha: e.target.value })} className="field" /></div>
+              <div><label className="block text-xs muted mb-1">Tipo</label>
+                <select value={editing.tipo} onChange={e => setEditing({ ...editing, tipo: e.target.value, cat: (categories[e.target.value] || [])[0] || '' })} className="field">
+                  <option>Egreso</option><option>Ingreso</option>
+                </select></div>
+              <div><label className="block text-xs muted mb-1">Categoría</label>
+                <select value={editing.cat} onChange={e => setEditing({ ...editing, cat: e.target.value })} className="field">
+                  {(categories[editing.tipo] || []).map(c => <option key={c}>{c}</option>)}
+                </select></div>
+              <div><label className="block text-xs muted mb-1">Método</label>
+                <select value={editing.metodo} onChange={e => setEditing({ ...editing, metodo: e.target.value })} className="field">
+                  {methods.map(m => <option key={m.n}>{m.n}</option>)}
+                </select></div>
+              <div className="col-span-2"><label className="block text-xs muted mb-1">Concepto</label><input value={editing.concepto} onChange={e => setEditing({ ...editing, concepto: e.target.value })} className="field" /></div>
+              <div><label className="block text-xs muted mb-1">Presupuesto</label><input type="number" step="0.01" value={editing.pres} onChange={e => setEditing({ ...editing, pres: e.target.value })} className="field num" /></div>
+              <div><label className="block text-xs muted mb-1">Monto</label><input type="number" step="0.01" value={editing.monto} onChange={e => setEditing({ ...editing, monto: e.target.value })} className="field num" /></div>
+              <div className="col-span-2"><label className="block text-xs muted mb-1">Forma de pago</label>
+                <select value={editing.meses} disabled={editing.tipo === 'Ingreso'} onChange={e => setEditing({ ...editing, meses: +e.target.value })} className="field">
+                  <option value={0}>De contado</option>
+                  {MSI_ALL.map(n => <option key={n} value={n}>{n} meses sin intereses</option>)}
+                </select></div>
+            </div>
+            <div className="flex flex-col-reverse sm:flex-row gap-2 sm:justify-between pt-2">
+              <button type="button" onClick={handleDeleteEdit} disabled={busy} className="btn btn-danger">{confirmDel ? '¿Seguro? Toca otra vez' : 'Eliminar'}</button>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setEditing(null)} className="btn flex-1">Cancelar</button>
+                <button type="submit" disabled={busy} className="btn btn-primary flex-1 px-6">Guardar</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Ticket */}
+      {ticketModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(24,22,13,.78)' }} onClick={() => setTicketModal(null)}>
+          <div onClick={e => e.stopPropagation()} className="card w-full max-w-md p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="font-semibold truncate">{ticketModal.mov.id} · {ticketModal.mov.concepto}</h2>
+              <button type="button" onClick={() => setTicketModal(null)} className="btn w-11 px-0">✕</button>
+            </div>
+            {ticketModal.loading && <p className="text-sm muted">Cargando foto desde Google Drive…</p>}
+            {ticketModal.error && <p className="text-sm t-neg">{ticketModal.error}</p>}
+            {ticketModal.dataUrl && <img src={ticketModal.dataUrl} alt="Foto del ticket" className="w-full rounded-xl paper p-1 max-h-[65vh] object-contain" />}
+            {ticketModal.mov.ticketUrl && !ticketModal.mov.ticketUrl.startsWith('data:') && (
+              <a href={ticketModal.mov.ticketUrl} target="_blank" rel="noopener noreferrer" className="btn w-full">Abrir archivo original en Drive ↗</a>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
