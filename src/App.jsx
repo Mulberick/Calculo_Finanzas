@@ -495,21 +495,27 @@ export default function App() {
     }
   }
 
-  async function handleSaveCategories(newCats) {
+  async function handleSaveCategories(newCats, renames = []) {
     setCategories(newCats);
+    if (renames.length > 0) {
+      setMovs(prev => prev.map(m => {
+        const hit = renames.find(r => r.tipo === m.tipo && r.from === m.cat);
+        return hit ? { ...m, cat: hit.to } : m;
+      }));
+    }
     if (config.scriptUrl) {
       setBusy(true);
       try {
-        const res = await callAppsScript(config, { action: 'saveCategories', categories: newCats });
+        const res = await callAppsScript(config, { action: 'saveCategories', categories: newCats, renames });
         applyRemoteData(res);
-        toast('✓ Categorías guardadas en Google Sheets');
+        toast(renames.length ? '✓ Categorías y registros actualizados en cascada' : '✓ Categorías guardadas en Google Sheets');
       } catch (err) {
         toast(`Error al guardar categorías: ${err.message}`, 'err');
       } finally {
         setBusy(false);
       }
     } else {
-      toast('✓ Categorías guardadas localmente');
+      toast(renames.length ? '✓ Categorías y registros actualizados localmente' : '✓ Categorías guardadas localmente');
     }
   }
 

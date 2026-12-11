@@ -11,7 +11,8 @@ export default function ConfigTab({
   const [draftMethods, setDraftMethods] = useState(methods);
   const [newMet, setNewMet] = useState({ n: '', corte: '', color: '#85CED1' });
   const [editCats, setEditCats] = useState(false);
-  const [draftCats, setDraftCats] = useState(categories);
+  const [draftCats, setDraftCats] = useState({ Ingreso: [], Egreso: [] });
+  const [confirmDelCat, setConfirmDelCat] = useState(null); // { tipo, idx, count }
   const [newCat, setNewCat] = useState({ tipo: 'Egreso', name: '' });
   const [pinInput, setPinInput] = useState(config.pin || '');
   const [urlInput, setUrlInput] = useState(config.scriptUrl || '');
@@ -45,10 +46,27 @@ export default function ConfigTab({
 
   function toggleEditCats() {
     if (!editCats) {
-      setDraftCats({ Ingreso: [...(categories.Ingreso || [])], Egreso: [...(categories.Egreso || [])] });
+      setDraftCats({
+        Ingreso: (categories.Ingreso || []).map(name => ({ orig: name, name })),
+        Egreso: (categories.Egreso || []).map(name => ({ orig: name, name })),
+      });
+      setConfirmDelCat(null);
       setEditCats(true);
     } else {
-      onSaveCategories(draftCats);
+      const renames = [];
+      const clean = { Ingreso: [], Egreso: [] };
+      ['Ingreso', 'Egreso'].forEach(t => {
+        (draftCats[t] || []).forEach(item => {
+          const nw = item.name.trim();
+          if (!nw) return;
+          clean[t].push(nw);
+          if (item.orig && item.orig !== nw) {
+            renames.push({ tipo: t, from: item.orig, to: nw });
+          }
+        });
+      });
+      onSaveCategories(clean, renames);
+      setConfirmDelCat(null);
       setEditCats(false);
     }
   }
@@ -58,9 +76,21 @@ export default function ConfigTab({
     const name = newCat.name.trim();
     if (!name) return toast('Escribe el nombre de la categoría', 'err');
     const list = draftCats[newCat.tipo] || [];
-    if (list.some(c => c.toLowerCase() === name.toLowerCase())) return toast('Esa categoría ya existe', 'err');
-    setDraftCats({ ...draftCats, [newCat.tipo]: [...list, name] });
+    if (list.some(c => c.name.toLowerCase() === name.toLowerCase())) return toast('Esa categoría ya existe', 'err');
+    setDraftCats({ ...draftCats, [newCat.tipo]: [...list, { orig: null, name }] });
     setNewCat({ ...newCat, name: '' });
+  }
+
+  function requestDeleteCat(t, idx) {
+    const item = draftCats[t][idx];
+    const origName = item.orig || item.name;
+    const count = movs.filter(m => m.tipo === t && m.cat === origName).length;
+    if (confirmDelCat && confirmDelCat.tipo === t && confirmDelCat.idx === idx) {
+      setDraftCats({ ...draftCats, [t]: draftCats[t].filter((_, i) => i !== idx) });
+      setConfirmDelCat(null);
+    } else {
+      setConfirmDelCat({ tipo: t, idx, count, name: item.name });
+    }
   }
 
   function saveConnForm(e) {
@@ -357,15 +387,29 @@ export default function ConfigTab({
                 <div key={t} className="space-y-2">
                   <p className={`text-xs font-semibold ${t === 'Ingreso' ? 't-ok' : 't-neg'}`}>{t === 'Ingreso' ? 'Ingresos' : 'Egresos'}</p>
                   <ul className="space-y-2">
-                    {(draftCats[t] || []).map((c, idx) => (
-                      <li key={idx} className="flex items-center gap-2">
-                        <input value={c} aria-label={`Categoría ${t}`} className="field flex-1"
-                          onChange={e => setDraftCats({ ...draftCats, [t]: draftCats[t].map((x, i) => i === idx ? e.target.value : x) })} />
-                        <button type="button" disabled={(draftCats[t] || []).length <= 1} aria-label={`Eliminar ${c}`}
-                          onClick={() => setDraftCats({ ...draftCats, [t]: draftCats[t].filter((_, i) => i !== idx) })}
-                          className="btn btn-danger w-11 px-0">✕</button>
-                      </li>
-                    ))}
+                    {(draftCats[t] || []).map((c, idx) => {
+                      const isConfirming = confirmDelCat && confirmDelCat.tipo === t && confirmDelCat.idx === idx;
+                      return (
+                        <li key={idx} className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <input value={c.name} aria-label={`Categoría ${t}`} className="field flex-1"
+                              onChange={e => setDraftCats({ ...draftCats, [t]: draftCats[t].map((x, i) => i === idx ? { ...x, name: e.target.value } : x) })} />
+                            <button type="button" disabled={(draftCats[t] || []).length <= 1} aria-label={`Eliminar ${c.name}`}
+                              onClick={() => requestDeleteCat(t, idx)}
+                              className={`btn btn-danger ${isConfirming ? 'px-3 text-xs' : 'w-11 px-0'}`}>
+                              {isConfirming ? '¿Confirmar?' : '✕'}
+                            </button>
+                          </div>
+                          {isConfirming && (
+                            <p className="text-xs t-warn">
+                              {confirmDelCat.count > 0
+                                ? `⚠ Tiene ${confirmDelCat.count} registro(s). Si la eliminas, esos registros conservarán "${confirmDelCat.name}" hasta que los edites.`
+                                : 'Toca "¿Confirmar?" otra vez para eliminar.'}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               ))}
