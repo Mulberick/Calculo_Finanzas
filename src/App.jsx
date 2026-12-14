@@ -6,6 +6,7 @@ import {
 } from './utils/finance';
 import { applyThemeToDom, getPalette } from './utils/themes';
 import { callAppsScript, makeTxId } from './utils/api';
+import { parsePDFStatement } from './utils/pdfStatement';
 import { DashboardGeneral, DashboardMsi } from './components/Dashboards';
 import ConfigTab from './components/ConfigTab';
 
@@ -975,12 +976,34 @@ export default function App() {
                             </select>
                           </div>
                           <div>
-                            <label htmlFor="impFile" className="block text-sm mb-1.5">Archivo CSV</label>
-                            <input id="impFile" type="file" accept=".csv" className="field" onChange={async e => {
+                            <label htmlFor="impFile" className="block text-sm mb-1.5">Archivo (PDF o CSV)</label>
+                            <input id="impFile" type="file" accept=".pdf,.csv" className="field" onChange={async e => {
                               const f = e.target.files?.[0]; if (!f) return;
-                              const rows = parseCSVStatement(await f.text());
-                              if (!rows.length) return toast('No encontré movimientos en el CSV (necesita fecha, descripción y monto).', 'err');
-                              startStatementReview(rows, f.name);
+                              if (/\.pdf$/i.test(f.name)) {
+                                setBusy(true);
+                                toast('Leyendo estado de cuenta PDF…', 'info');
+                                try {
+                                  const res = await parsePDFStatement(f);
+                                  if (res.isScanned) {
+                                    toast('Este PDF parece ser una imagen escaneada sin texto seleccionable.', 'err');
+                                    return;
+                                  }
+                                  if (!res.rows.length) {
+                                    toast('No pude detectar filas de movimientos con fecha y monto en este PDF.', 'err');
+                                    return;
+                                  }
+                                  startStatementReview(res.rows, f.name);
+                                  toast(`✓ ${res.rows.length} movimientos detectados del PDF`);
+                                } catch (err) {
+                                  toast(`Error al leer PDF: ${err.message}`, 'err');
+                                } finally {
+                                  setBusy(false);
+                                }
+                              } else {
+                                const rows = parseCSVStatement(await f.text());
+                                if (!rows.length) return toast('No encontré movimientos en el CSV (necesita fecha, descripción y monto).', 'err');
+                                startStatementReview(rows, f.name);
+                              }
                             }} />
                           </div>
                         </div>
@@ -995,7 +1018,15 @@ export default function App() {
                             <h2 className="font-semibold">{impFile} · {impMetodo}</h2>
                             <p className="text-xs muted">{drafts.length} movimientos detectados</p>
                           </div>
-                          <div className="flex gap-2">
+                          <div className="flex flex-wrap gap-2">
+                            <button type="button" className="btn" onClick={() => {
+                              const escCsv = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+                              const head = ['Fecha','Descripcion','Tipo','Categoria','Monto','MSI','Metodo'];
+                              const lines = drafts.map(d => [d.fecha, d.concepto, d.tipo, d.cat, d.tipo === 'Ingreso' ? -d.monto : d.monto, d.meses, d.metodo].map(escCsv).join(','));
+                              const blob = new Blob(['\ufeff' + [head.join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
+                              const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `${impFile.replace(/\.[^.]+$/, '')}_movimientos.csv`; a.click();
+                              URL.revokeObjectURL(a.href);
+                            }}>⤓ Descargar CSV</button>
                             <button type="button" className="btn" onClick={() => { const all = drafts.every(d => d.inc); setDrafts(drafts.map(d => ({ ...d, inc: !all }))); }}>
                               {drafts.every(d => d.inc) ? 'Quitar selección' : 'Seleccionar todo'}
                             </button>
@@ -1043,6 +1074,29 @@ export default function App() {
                                   {MSI_ALL.map(n => <option key={n} value={n}>{n} meses sin intereses</option>)}
                                 </select>
                               </div>
+                              <details>
+                                <summary className="btn text-sm">✎ Editar ticket</summary>
+                                <div className="grid grid-cols-2 gap-3 mt-3">
+                                  <div className="col-span-2">
+                                    <label className="block text-xs muted mb-1">Concepto</label>
+                                    <input value={d.concepto} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, concepto: e.target.value } : x))} className="field" />
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs muted mb-1">Fecha</label>
+                                    <input type="date" value={d.fecha} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, fecha: e.target.value } : x))} className="field" />
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs muted mb-1">Monto total</label>
+                                    <input type="number" step="0.01" value={d.monto} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, monto: Math.abs(parseFloat(e.target.value) || 0) } : x))} className="field num" />
+                                  </div>
+                                  <div className="col-span-2">
+                                    <label className="block text-xs muted mb-1">Tipo</label>
+                                    <select value={d.tipo} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, tipo: e.target.value, cat: (categories[e.target.value] || [])[0] || 'Otro', meses: e.target.value === 'Ingreso' ? 0 : x.meses } : x))} className="field">
+                                      <option>Egreso</option><option>Ingreso</option>
+                                    </select>
+                                  </div>
+                                </div>
+                              </details>
                             </li>
                           ))}
                         </ul>
