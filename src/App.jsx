@@ -410,15 +410,15 @@ export default function App() {
   // Estado de cuenta
   function startStatementReview(rows, fname) {
     setImpFile(fname);
-    const created = rows.map(([f, desc, amt], i) => {
+    const created = rows.map(([f, desc, amt, detectedMsi = 0], i) => {
       const pago = amt < 0 && /pago|abono|gracias|pymt/i.test(desc);
       const t = amt < 0 ? 'Ingreso' : 'Egreso';
       const m = Math.abs(amt);
       const mm = desc.match(/\b(\d{1,2})\s*MSI\b|\bMSI\s*(\d{1,2})\b/i);
-      const msi = mm ? +(mm[1] || mm[2]) : 0;
+      const msi = detectedMsi > 0 ? detectedMsi : (mm ? +(mm[1] || mm[2]) : 0);
       const dup = movs.find(x => x.fecha === f && Math.abs(x.monto - m) < 0.01);
       return {
-        i, fecha: f, desc, concepto: cleanConcept(desc), tipo: t,
+        i, fecha: f, desc, concepto: cleanConcept(desc, movs), tipo: t,
         cat: t === 'Ingreso' ? 'Otros' : suggestCat(desc, movs),
         monto: m, meses: MSI_ALL.includes(msi) ? msi : 0, msiDetect: msi,
         metodo: impMetodo, pago, dup: dup?.id || null, inc: !pago && !dup,
@@ -1052,14 +1052,24 @@ export default function App() {
                             </details>
                           ) : null;
                         })()}
+                        <datalist id="impConceptList">
+                          {[...new Set(movs.map(m => m.concepto).filter(Boolean))].sort().map(c => <option key={c} value={c} />)}
+                        </datalist>
                         <ul className="grid grid-cols-1 xl:grid-cols-2 gap-3">
                           {drafts.map((d, idx) => (
                             <li key={d.i} className={`card p-3 sm:p-4 space-y-3 ${d.inc ? '' : 'opacity-60'}`}>
                               <div className="flex items-start gap-3">
                                 <input type="checkbox" checked={d.inc} onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, inc: e.target.checked } : x))} className="w-6 h-6 mt-0.5 shrink-0" />
-                                <div className="min-w-0 flex-1">
-                                  <p className="font-medium truncate">{d.concepto}</p>
-                                  <p className="text-xs muted truncate">Ticket {idx + 1} · {fdate(d.fecha)} · “{d.desc}”</p>
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <input list="impConceptList" value={d.concepto} aria-label="Concepto del movimiento"
+                                    onChange={e => setDrafts(drafts.map((x, i) => i === idx ? { ...x, concepto: e.target.value } : x))}
+                                    className="field font-medium" style={{ minHeight: 38 }} />
+                                  <p className="text-xs muted truncate">
+                                    Ticket {idx + 1} · {fdate(d.fecha)} · “{d.desc}”
+                                    {d.pago ? ' · Pago a tarjeta' : ''}
+                                    {d.dup ? ` · Posible duplicado (${d.dup})` : ''}
+                                    {d.msiDetect ? ` · ${d.msiDetect} MSI` : ''}
+                                  </p>
                                 </div>
                                 <p className={`num font-semibold whitespace-nowrap ${d.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
                                   {d.tipo === 'Ingreso' ? '+' : '−'}{money(d.monto)}

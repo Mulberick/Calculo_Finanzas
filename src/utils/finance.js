@@ -99,10 +99,27 @@ export function suggestCat(desc, movs) {
   return h ? h.cat : 'Otro';
 }
 
-export function cleanConcept(desc) {
-  const s = desc.replace(/\b\d{1,2}\s*MSI\b|\bMSI\s*\d{1,2}\b/ig, '')
-    .replace(/\*\S*/g, '').replace(/\S+\.(com|mx)\S*/ig, '')
-    .replace(/\b(suc|sucursal)\b.*$/i, '').replace(/\s{2,}/g, ' ').trim();
+export function cleanConcept(desc, movs) {
+  let s = String(desc || '')
+    .replace(/\|\s*RFC\s*:?\s*[^+\-$−]*/ig, '')
+    .replace(/\b\d{1,2}\s*MSI\b|\bMSI\s*\d{1,2}\b/ig, '')
+    .replace(/^(dlo|clip\s*mx|mercadopago|paypal|str|mp|openpay|conekta|stripe)\s*\*+\s*/ig, '')
+    .replace(/\S+\.(com|mx)\S*/ig, '')
+    .replace(/\b(suc|sucursal)\b.*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (/\b(uber|ubr)\b/i.test(s)) return 'Uber';
+
+  // Buscar coincidencia con conceptos previos del usuario para unificar nombres
+  const lower = s.toLowerCase();
+  const prevConcepts = [...new Set((movs || []).map(m => String(m.concepto || '').trim()).filter(c => c.length >= 3))]
+    .sort((a, b) => b.length - a.length);
+  for (const prev of prevConcepts) {
+    const pLow = prev.toLowerCase();
+    if (lower.includes(pLow)) return prev;
+  }
+
   return (s || desc).toLowerCase().replace(/(^|\s)\S/g, c => c.toUpperCase());
 }
 
