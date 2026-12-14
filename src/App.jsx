@@ -5,7 +5,7 @@ import {
   parseIso, pctS, schedule, suggestCat, sum,
 } from './utils/finance';
 import { applyThemeToDom, getPalette } from './utils/themes';
-import { callAppsScript } from './utils/api';
+import { callAppsScript, makeTxId } from './utils/api';
 import { DashboardGeneral, DashboardMsi } from './components/Dashboards';
 import ConfigTab from './components/ConfigTab';
 
@@ -96,6 +96,14 @@ export default function App() {
   const [customMeses, setCustomMeses] = useState('9');
   const [ticketFile, setTicketFile] = useState(null); // { name, origKb, compKb, w, h, dataUrl }
   const [formErr, setFormErr] = useState({ monto: false, concepto: false });
+  const [pendingBatch, setPendingBatch] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_queue_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return [];
+  });
+  const savingLockRef = useRef(false);
 
   // Estado de cuenta state
   const [impMetodo, setImpMetodo] = useState('NU');
@@ -128,6 +136,21 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem('pp_cats_v1', JSON.stringify(categories)); } catch (_) {}
   }, [categories]);
+
+  useEffect(() => {
+    try { localStorage.setItem('pp_queue_v1', JSON.stringify(pendingBatch)); } catch (_) {}
+  }, [pendingBatch]);
+
+  useEffect(() => {
+    const onBeforeUnload = e => {
+      if (busy || savingLockRef.current) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [busy]);
 
   function toast(msg, kind = 'ok') {
     setToastState({ msg, kind, visible: true });
@@ -272,15 +295,14 @@ export default function App() {
     img.src = url;
   }
 
-  async function handleRegisterSubmit(e) {
-    e.preventDefault();
+  function buildDraftFromForm() {
     const valMonto = parseFloat(monto);
     const valConcepto = concepto.trim();
     const b1 = !(valMonto > 0), b2 = !valConcepto;
     setFormErr({ monto: b1, concepto: b2 });
-    if (b1 || b2) return;
-
-    const newMov = {
+    if (b1 || b2) return null;
+    return {
+      _qid: makeTxId(),
       fecha: fecha || isoDate(TODAY),
       tipo,
       cat,
@@ -290,38 +312,98 @@ export default function App() {
       meses: activeMeses,
       metodo,
       origen: ticketFile ? 'Ticket' : 'Manual',
+      ticketBase64: ticketFile?.dataUrl || '',
+      ticketName: ticketFile?.name || '',
     };
+  }
+
+  function clearRegForm() {
+    setMonto(''); setConcepto(''); setPres(''); setTicketFile(null);
+    if (ticketInputRef.current) ticketInputRef.current.value = '';
+    setPagoModo('contado'); setFecha(isoDate(TODAY));
+  }
+
+  function handleAddToQueue() {
+    const item = buildDraftFromForm();
+    if (!item) return;
+    setPendingBatch(q => [...q, item]);
+    clearRegForm();
+    toast(`+ "${item.concepto}" agregado a la lista (${pendingBatch.length + 1})`, 'info');
+  }
+
+  async function handleSaveQueue() {
+    if (!pendingBatch.length || savingLockRef.current) return;
+    savingLockRef.current = true;
+    const txId = makeTxId();
+    const payload = pendingBatch.map(({ _qid, ticketName, ...rest }) => rest);
+
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, {
+          action: 'importBatch',
+          clientTxId: txId,
+          movements: payload,
+          driveConfig: { root: config.driveRoot, tickets: config.driveTickets },
+        });
+        applyRemoteData(res);
+        setPendingBatch([]);
+        toast(`✓ ${payload.length} movimientos guardados en Google Sheets`);
+      } catch (err) {
+        toast(`Error al guardar lote (tu lista sigue intacta): ${err.message}`, 'err');
+      } finally {
+        setBusy(false);
+        savingLockRef.current = false;
+      }
+    } else {
+      const merged = [...movs, ...payload.map((p, idx) => ({ ...p, _s: Date.now() + idx, ticketUrl: p.ticketBase64 || '' }))]
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(merged);
+      setPendingBatch([]);
+      savingLockRef.current = false;
+      toast(`✓ ${payload.length} movimientos guardados localmente`);
+    }
+  }
+
+  async function handleRegisterSubmit(e) {
+    e.preventDefault();
+    if (savingLockRef.current) return;
+    const item = buildDraftFromForm();
+    if (!item) return;
+    savingLockRef.current = true;
+    const { _qid, ticketName, ticketBase64, ...newMov } = item;
 
     if (config.scriptUrl) {
       setBusy(true);
       try {
         const res = await callAppsScript(config, {
           action: 'saveMovement',
+          clientTxId: _qid,
           movement: newMov,
-          ticketBase64: ticketFile?.dataUrl || '',
+          ticketBase64: ticketBase64 || '',
           driveConfig: { root: config.driveRoot, tickets: config.driveTickets },
         });
         applyRemoteData(res);
-        toast(`✓ ${res.id} guardado en Google Sheets${activeMeses ? ` · ${activeMeses} MSI` : ''}`);
+        toast(`✓ ${res.id || 'Movimiento'} guardado en Google Sheets${newMov.meses ? ` · ${newMov.meses} MSI` : ''}`);
+        clearRegForm();
       } catch (err) {
         toast(`Error al guardar: ${err.message}`, 'err');
-        setBusy(false);
-        return;
       } finally {
         setBusy(false);
+        savingLockRef.current = false;
       }
     } else {
-      const next = [...movs, { ...newMov, _s: Date.now(), ticketUrl: ticketFile ? ticketFile.dataUrl : '' }]
+      const next = [...movs, { ...newMov, _s: Date.now(), ticketUrl: ticketBase64 || '' }]
         .sort((a, b) => a.fecha.localeCompare(b.fecha))
         .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
         .reverse();
       setMovs(next);
-      toast(`✓ Guardado en modo local${activeMeses ? ` · ${activeMeses} MSI` : ''}`);
+      savingLockRef.current = false;
+      toast(`✓ Guardado en modo local${newMov.meses ? ` · ${newMov.meses} MSI` : ''}`);
+      clearRegForm();
     }
-
-    setMonto(''); setConcepto(''); setPres(''); setTicketFile(null);
-    if (ticketInputRef.current) ticketInputRef.current.value = '';
-    setPagoModo('contado'); setFecha(isoDate(TODAY));
   }
 
   // Estado de cuenta
@@ -346,7 +428,8 @@ export default function App() {
 
   async function handleImportSave() {
     const sel = drafts.filter(d => d.inc && d.monto > 0);
-    if (!sel.length) return;
+    if (!sel.length || savingLockRef.current) return;
+    savingLockRef.current = true;
     const payload = sel.map(d => ({
       fecha: d.fecha, tipo: d.tipo, cat: d.cat, concepto: d.concepto,
       pres: d.monto, monto: d.monto, meses: d.tipo === 'Egreso' ? d.meses : 0,
@@ -356,15 +439,17 @@ export default function App() {
     if (config.scriptUrl) {
       setBusy(true);
       try {
-        const res = await callAppsScript(config, { action: 'importBatch', movements: payload });
+        const res = await callAppsScript(config, { action: 'importBatch', clientTxId: makeTxId(), movements: payload });
         applyRemoteData(res);
         toast(`✓ ${sel.length} movimientos importados a Google Sheets`);
       } catch (err) {
         toast(`Error al importar: ${err.message}`, 'err');
         setBusy(false);
+        savingLockRef.current = false;
         return;
       } finally {
         setBusy(false);
+        savingLockRef.current = false;
       }
     } else {
       const merged = [...movs, ...payload.map((p, idx) => ({ ...p, _s: Date.now() + idx, ticketUrl: '' }))]
@@ -372,6 +457,7 @@ export default function App() {
         .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
         .reverse();
       setMovs(merged);
+      savingLockRef.current = false;
       toast(`✓ ${sel.length} movimientos importados (modo local)`);
     }
     setDrafts([]); setImpFile('');
@@ -402,59 +488,67 @@ export default function App() {
 
   async function handleSaveEdit(e) {
     e.preventDefault();
-    if (!editing) return;
+    if (!editing || savingLockRef.current) return;
     const updated = { ...editing, meses: editing.tipo === 'Ingreso' ? 0 : Number(editing.meses) || 0, pres: Number(editing.pres) || 0, monto: Number(editing.monto) || 0 };
+    const snapshot = movs;
+    // Actualización optimista inmediata
+    const optimistic = movs.map(m => m.id === updated.id ? updated : m)
+      .sort((a, b) => a.fecha.localeCompare(b.fecha))
+      .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+      .reverse();
+    setMovs(optimistic);
+    setEditing(null);
+
     if (config.scriptUrl) {
+      savingLockRef.current = true;
       setBusy(true);
       try {
-        const res = await callAppsScript(config, { action: 'updateMovement', movement: updated });
+        const res = await callAppsScript(config, { action: 'updateMovement', clientTxId: makeTxId(), movement: updated });
         applyRemoteData(res);
-        toast(`✓ ${res.id} actualizado en Google Sheets`);
+        toast(`✓ ${res.id || updated.id} actualizado en Google Sheets`);
       } catch (err) {
-        toast(err.message, 'err');
-        setBusy(false);
-        return;
+        setMovs(snapshot);
+        toast(`No se pudo actualizar: ${err.message}`, 'err');
       } finally {
         setBusy(false);
+        savingLockRef.current = false;
       }
     } else {
-      const next = movs.map(m => m.id === updated.id ? updated : m)
-        .sort((a, b) => a.fecha.localeCompare(b.fecha))
-        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
-        .reverse();
-      setMovs(next);
       toast('✓ Movimiento actualizado');
     }
-    setEditing(null);
   }
 
   async function handleDeleteEdit() {
-    if (!editing) return;
+    if (!editing || savingLockRef.current) return;
     if (!confirmDel) { setConfirmDel(true); return; }
     const id = editing.id;
+    const snapshot = movs;
+    // Eliminación optimista inmediata
+    const optimistic = movs.filter(m => m.id !== id)
+      .sort((a, b) => a.fecha.localeCompare(b.fecha))
+      .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+      .reverse();
+    setMovs(optimistic);
+    setEditing(null);
+    setConfirmDel(false);
+
     if (config.scriptUrl) {
+      savingLockRef.current = true;
       setBusy(true);
       try {
-        const res = await callAppsScript(config, { action: 'deleteMovement', id });
+        const res = await callAppsScript(config, { action: 'deleteMovement', clientTxId: makeTxId(), id });
         applyRemoteData(res);
         toast(`${id} eliminado · IDs recalculados`, 'info');
       } catch (err) {
-        toast(err.message, 'err');
-        setBusy(false);
-        return;
+        setMovs(snapshot);
+        toast(`No se pudo eliminar: ${err.message}`, 'err');
       } finally {
         setBusy(false);
+        savingLockRef.current = false;
       }
     } else {
-      const next = movs.filter(m => m.id !== id)
-        .sort((a, b) => a.fecha.localeCompare(b.fecha))
-        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
-        .reverse();
-      setMovs(next);
       toast(`${id} eliminado`, 'info');
     }
-    setEditing(null);
-    setConfirmDel(false);
   }
 
   async function openTicketViewer(m) {
@@ -752,9 +846,84 @@ export default function App() {
                         )}
                       </div>
 
-                      <button id="btnSave" type="submit" disabled={busy} className="btn btn-primary w-full" style={{ minHeight: 54, fontSize: 16 }}>
-                        {busy ? 'Guardando…' : 'Guardar movimiento'}
-                      </button>
+                      {ticketFile && (() => {
+                        const sameDate = movs.filter(m => m.fecha === (fecha || isoDate(TODAY)));
+                        return sameDate.length > 0 ? (
+                          <div className="rounded-xl p-3 text-xs space-y-1.5" style={{ background: 'rgba(209,198,134,.14)', border: '1px solid var(--sand)' }}>
+                            <p className="font-semibold t-warn">Ya hay {sameDate.length} movimiento(s) el {fdate(fecha || isoDate(TODAY))}:</p>
+                            <ul className="space-y-1">
+                              {sameDate.map(m => (
+                                <li key={m.id} className="flex justify-between gap-2">
+                                  <span className="truncate">{m.id} · {m.concepto} ({m.metodo})</span>
+                                  <span className="num whitespace-nowrap">{money(m.monto)}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : null;
+                      })()}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <button type="button" onClick={handleAddToQueue} disabled={busy} className="btn w-full" style={{ minHeight: 52, fontSize: 15 }}>
+                          + Agregar a la lista {pendingBatch.length > 0 ? `(${pendingBatch.length})` : ''}
+                        </button>
+                        <button id="btnSave" type="submit" disabled={busy} className="btn btn-primary w-full" style={{ minHeight: 52, fontSize: 16 }}>
+                          {busy ? 'Guardando…' : 'Guardar ahora'}
+                        </button>
+                      </div>
+
+                      {pendingBatch.length > 0 && (() => {
+                        const qDates = new Set(pendingBatch.map(x => x.fecha));
+                        const existingOnDates = movs.filter(m => qDates.has(m.fecha));
+                        return (
+                          <div className="card p-4 space-y-3" style={{ borderColor: 'var(--primary)' }}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <h2 className="font-semibold">Lista por guardar ({pendingBatch.length})</h2>
+                                <p className="text-xs muted">Se enviarán todos juntos en una sola petición (guardado en este dispositivo)</p>
+                              </div>
+                              <button type="button" onClick={() => setPendingBatch([])} disabled={busy} className="btn btn-danger" style={{ minHeight: 36, fontSize: 12 }}>
+                                Vaciar lista
+                              </button>
+                            </div>
+                            <ul className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                              {pendingBatch.map((q, idx) => (
+                                <li key={q._qid} className="rounded-xl p-2.5 flex items-center justify-between gap-2 text-sm" style={{ background: 'var(--surface-2)' }}>
+                                  <div className="min-w-0 flex-1">
+                                    <p className="font-medium truncate">
+                                      {q.concepto} {q.ticketBase64 ? '🧾' : ''} {q.meses > 0 ? <span className="badge b-pri ml-1">{q.meses} MSI</span> : null}
+                                    </p>
+                                    <p className="text-xs muted truncate">{fdate(q.fecha)} · {q.cat} · {q.metodo}</p>
+                                  </div>
+                                  <span className={`num font-semibold whitespace-nowrap ${q.tipo === 'Ingreso' ? 't-ok' : 't-neg'}`}>
+                                    {q.tipo === 'Ingreso' ? '+' : '−'}{money(q.monto)}
+                                  </span>
+                                  <button type="button" onClick={() => setPendingBatch(b => b.filter((_, i) => i !== idx))}
+                                    aria-label={`Quitar ${q.concepto}`} className="btn btn-danger w-9 px-0" style={{ minHeight: 36 }}>✕</button>
+                                </li>
+                              ))}
+                            </ul>
+                            {existingOnDates.length > 0 && (
+                              <details className="rounded-xl p-2.5 text-xs" style={{ background: 'rgba(209,198,134,.12)', border: '1px solid var(--sand)' }}>
+                                <summary className="cursor-pointer font-semibold t-warn">
+                                  ⚠ Ver {existingOnDates.length} movimiento(s) ya registrados en esas fechas
+                                </summary>
+                                <ul className="mt-2 space-y-1">
+                                  {existingOnDates.map(m => (
+                                    <li key={m.id} className="flex justify-between gap-2">
+                                      <span className="truncate">{fdate(m.fecha)} · {m.id} · {m.concepto}</span>
+                                      <span className="num whitespace-nowrap">{money(m.monto)}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </details>
+                            )}
+                            <button type="button" onClick={handleSaveQueue} disabled={busy} className="btn btn-primary w-full" style={{ minHeight: 48 }}>
+                              {busy ? 'Guardando lote…' : `Guardar todos (${pendingBatch.length}) en Google Sheets`}
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </form>
 
                     <aside className="space-y-4 min-w-0">
@@ -833,6 +1002,25 @@ export default function App() {
                             <button type="button" className="btn" onClick={() => setDrafts([])}>Cancelar</button>
                           </div>
                         </div>
+                        {(() => {
+                          const dates = new Set(drafts.map(d => d.fecha));
+                          const existing = movs.filter(m => dates.has(m.fecha));
+                          return existing.length > 0 ? (
+                            <details className="card p-3 sm:p-4 text-xs" style={{ borderColor: 'var(--sand)' }}>
+                              <summary className="cursor-pointer font-semibold t-warn">
+                                ⚠ Ya hay {existing.length} movimiento(s) registrados en las fechas de este estado de cuenta (toca para revisar y evitar duplicados)
+                              </summary>
+                              <ul className="mt-2.5 space-y-1.5 max-h-48 overflow-y-auto">
+                                {existing.map(m => (
+                                  <li key={m.id} className="flex justify-between gap-2 py-1" style={{ borderTop: '1px solid rgba(103,123,124,.35)' }}>
+                                    <span className="truncate">{fdate(m.fecha)} · {m.id} · {m.concepto} ({m.metodo})</span>
+                                    <span className="num whitespace-nowrap">{money(m.monto)}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          ) : null;
+                        })()}
                         <ul className="grid grid-cols-1 xl:grid-cols-2 gap-3">
                           {drafts.map((d, idx) => (
                             <li key={d.i} className={`card p-3 sm:p-4 space-y-3 ${d.inc ? '' : 'opacity-60'}`}>

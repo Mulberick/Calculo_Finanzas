@@ -1,3 +1,8 @@
+export function makeTxId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return 'tx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+}
+
 export async function callAppsScript(config, payload) {
   if (!config?.scriptUrl) {
     throw new Error('No hay URL de Apps Script configurada.');
@@ -7,6 +12,7 @@ export async function callAppsScript(config, payload) {
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     body: JSON.stringify({
       token: config.token || '',
+      clientTxId: payload.clientTxId || makeTxId(),
       ...payload,
     }),
   });
