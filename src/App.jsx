@@ -104,6 +104,15 @@ export default function App() {
     } catch (_) {}
     return [];
   });
+  const [pendingEdits, setPendingEdits] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_edits_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return {};
+  });
+  const pendingEditsRef = useRef(pendingEdits);
+  pendingEditsRef.current = pendingEdits;
   const savingLockRef = useRef(false);
 
   // Estado de cuenta state (auto-guardado en localStorage para no perder ediciones si se recarga)
@@ -160,15 +169,23 @@ export default function App() {
   }, [drafts, impFile, impMetodo]);
 
   useEffect(() => {
+    try {
+      const keys = Object.keys(pendingEdits);
+      if (keys.length > 0) localStorage.setItem('pp_edits_v1', JSON.stringify(pendingEdits));
+      else localStorage.removeItem('pp_edits_v1');
+    } catch (_) {}
+  }, [pendingEdits]);
+
+  useEffect(() => {
     const onBeforeUnload = e => {
-      if (busy || savingLockRef.current || drafts.length > 0 || pendingBatch.length > 0) {
+      if (busy || savingLockRef.current || drafts.length > 0 || pendingBatch.length > 0 || Object.keys(pendingEdits).length > 0) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [busy, drafts.length, pendingBatch.length]);
+  }, [busy, drafts.length, pendingBatch.length, pendingEdits]);
 
   function toast(msg, kind = 'ok') {
     setToastState({ msg, kind, visible: true });
@@ -181,10 +198,14 @@ export default function App() {
     setTip({ text, x: e.clientX, y: e.clientY });
   }
 
-  function applyRemoteData(data) {
+  function applyRemoteData(data, editsOverride) {
     if (data.categories) setCategories(data.categories);
     if (data.methods?.length) setMethods(data.methods);
-    if (data.movements) setMovs(data.movements);
+    if (data.movements) {
+      const edMap = editsOverride !== undefined ? editsOverride : pendingEditsRef.current;
+      const hasEd = edMap && Object.keys(edMap).length > 0;
+      setMovs(hasEd ? data.movements.map(m => (edMap[m.id] ? { ...m, ...edMap[m.id] } : m)) : data.movements);
+    }
     if (typeof data.msiRowsCount === 'number') setMsiRowsCount(data.msiRowsCount);
     if (data.sheetUrl || data.sheetName || data.sheetId) {
       setConnStatus(s => ({
@@ -504,42 +525,80 @@ export default function App() {
 
   const activeFilterCount = [fx.anio !== 'Todos', fx.mes !== 'Todos', fx.tipo !== 'Todos', fx.cat !== 'Todas', fx.metodo !== 'Todos', fx.origen !== 'Todos'].filter(Boolean).length;
 
-  async function handleSaveEdit(e) {
+  function handleSaveEdit(e) {
     e.preventDefault();
     if (!editing || savingLockRef.current) return;
-    const updated = { ...editing, meses: editing.tipo === 'Ingreso' ? 0 : Number(editing.meses) || 0, pres: Number(editing.pres) || 0, monto: Number(editing.monto) || 0 };
-    const snapshot = movs;
-    // Actualización optimista inmediata
-    const optimistic = movs.map(m => m.id === updated.id ? updated : m)
-      .sort((a, b) => a.fecha.localeCompare(b.fecha))
-      .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
-      .reverse();
-    setMovs(optimistic);
+    if (!movs.some(m => m.id === editing.id)) {
+      toast(`No se encontró ${editing.id} en la tabla actual (no se duplicó).`, 'err');
+      return;
+    }
+    const updated = {
+      ...editing,
+      meses: editing.tipo === 'Ingreso' ? 0 : Number(editing.meses) || 0,
+      pres: Number(editing.pres) || 0,
+      monto: Number(editing.monto) || 0,
+    };
+    // Actualización local inmediata sin renumerar IDs para poder editar varios seguidos sin perder el ID real del Sheet
+    setMovs(prev => prev.map(m => (m.id === updated.id ? updated : m)));
+    const nextEdits = { ...pendingEdits, [updated.id]: updated };
+    setPendingEdits(nextEdits);
     setEditing(null);
+    const n = Object.keys(nextEdits).length;
+    toast(`✓ Cambio agregado (${n} ${n === 1 ? 'edición por guardar' : 'ediciones por guardar'})`, 'info');
+  }
 
+  async function handleFlushEdits() {
+    const list = Object.values(pendingEdits);
+    if (!list.length || savingLockRef.current) return;
     if (config.scriptUrl) {
       savingLockRef.current = true;
       setBusy(true);
       try {
-        const res = await callAppsScript(config, { action: 'updateMovement', clientTxId: makeTxId(), movement: updated });
-        applyRemoteData(res);
-        toast(`✓ ${res.id || updated.id} actualizado en Google Sheets`);
+        const res = await callAppsScript(config, {
+          action: 'batchUpdateMovements',
+          clientTxId: makeTxId(),
+          edits: list,
+        });
+        setPendingEdits({});
+        applyRemoteData(res, {});
+        toast(`✓ ${list.length} ${list.length === 1 ? 'cambio guardado' : 'cambios guardados'} en Google Sheets`);
       } catch (err) {
-        setMovs(snapshot);
-        toast(`No se pudo actualizar: ${err.message}`, 'err');
+        toast(`No se pudieron guardar los cambios: ${err.message}`, 'err');
       } finally {
         setBusy(false);
         savingLockRef.current = false;
       }
     } else {
-      toast('✓ Movimiento actualizado');
+      const next = [...movs]
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(next);
+      setPendingEdits({});
+      toast(`✓ ${list.length} ${list.length === 1 ? 'cambio guardado' : 'cambios guardados'} (modo local)`);
     }
+  }
+
+  function handleDiscardEdits() {
+    setPendingEdits({});
+    if (config.scriptUrl) {
+      syncFromSheet();
+    }
+    toast('Cambios pendientes descartados', 'info');
   }
 
   async function handleDeleteEdit() {
     if (!editing || savingLockRef.current) return;
     if (!confirmDel) { setConfirmDel(true); return; }
     const id = editing.id;
+    const otherEdits = Object.keys(pendingEdits).filter(k => k !== id);
+    if (otherEdits.length > 0) {
+      toast('Primero guarda o descarta tus ediciones pendientes antes de eliminar.', 'err');
+      return;
+    }
+    if (pendingEdits[id]) {
+      setPendingEdits({});
+    }
     const snapshot = movs;
     // Eliminación optimista inmediata
     const optimistic = movs.filter(m => m.id !== id)
@@ -984,7 +1043,26 @@ export default function App() {
                     {!drafts.length ? (
                       <div className="card p-5 space-y-4 max-w-2xl">
                         <h2 className="font-semibold text-lg">Importar estado de cuenta</h2>
-                        <p className="text-sm muted">Cada compra detectada se convierte en un ticket borrador editable antes de guardarse. Al guardar se registra <strong style={{ color: 'var(--text)' }}>solo el total de cada compra</strong>.</p>
+                        {Object.keys(pendingEdits).length > 0 && (
+                  <div className="card p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3" style={{ borderColor: 'var(--primary)' }}>
+                    <div>
+                      <p className="font-semibold text-sm">
+                        {Object.keys(pendingEdits).length} {Object.keys(pendingEdits).length === 1 ? 'movimiento editado' : 'movimientos editados'} sin guardar en Google Sheets
+                      </p>
+                      <p className="text-xs muted">Puedes seguir editando otros y guardar todo junto en una sola petición</p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" disabled={busy} onClick={handleDiscardEdits} className="btn">
+                        Descartar
+                      </button>
+                      <button type="button" disabled={busy} onClick={handleFlushEdits} className="btn btn-primary">
+                        {busy ? 'Guardando…' : `Guardar cambios (${Object.keys(pendingEdits).length})`}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-sm muted">Cada compra detectada se convierte en un ticket borrador editable antes de guardarse. Al guardar se registra <strong style={{ color: 'var(--text)' }}>solo el total de cada compra</strong>.</p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                           <div>
                             <label htmlFor="impMetodo" className="block text-sm mb-1.5">Tarjeta o cuenta</label>
@@ -1198,6 +1276,25 @@ export default function App() {
                   </div>
                 )}
 
+                {Object.keys(pendingEdits).length > 0 && (
+                  <div className="card p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3" style={{ borderColor: 'var(--primary)' }}>
+                    <div>
+                      <p className="font-semibold text-sm">
+                        {Object.keys(pendingEdits).length} {Object.keys(pendingEdits).length === 1 ? 'movimiento editado' : 'movimientos editados'} sin guardar en Google Sheets
+                      </p>
+                      <p className="text-xs muted">Puedes seguir editando otros y guardar todo junto en una sola petición</p>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button type="button" disabled={busy} onClick={handleDiscardEdits} className="btn">
+                        Descartar
+                      </button>
+                      <button type="button" disabled={busy} onClick={handleFlushEdits} className="btn btn-primary">
+                        {busy ? 'Guardando…' : `Guardar cambios (${Object.keys(pendingEdits).length})`}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <p className="text-sm muted">
                   {filteredMovs.length} movimientos · <span className="t-ok">+{money(sum(filteredMovs.filter(x => x.tipo === 'Ingreso'), x => x.monto))}</span> · <span className="t-neg">−{money(sum(filteredMovs.filter(x => x.tipo === 'Egreso'), x => x.monto))}</span>
                 </p>
@@ -1216,7 +1313,10 @@ export default function App() {
                       <tbody>
                         {filteredMovs.map((x, i) => (
                           <tr key={x.id} style={i % 2 ? { background: 'var(--surface-2)' } : undefined}>
-                            <td className="px-3 py-1.5 font-mono text-xs">{x.id}</td>
+                            <td className="px-3 py-1.5 font-mono text-xs">
+                              {x.id}
+                              {pendingEdits[x.id] && <span className="badge b-sand ml-1.5">Editado</span>}
+                            </td>
                             <td className="px-3 py-1.5 whitespace-nowrap">{fdate(x.fecha)}</td>
                             <td className="px-3 py-1.5">{x.tipo}</td>
                             <td className="px-3 py-1.5">{x.cat}</td>
@@ -1242,7 +1342,9 @@ export default function App() {
                     <li key={x.id} className="card p-3 flex items-center gap-3">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs muted">
-                          <span className="font-mono">{x.id}</span><span>{fdate(x.fecha)}</span>
+                          <span className="font-mono">{x.id}</span>
+                          {pendingEdits[x.id] && <span className="badge b-sand">Editado</span>}
+                          <span>{fdate(x.fecha)}</span>
                           {x.meses > 0 && <span className="badge b-pri">{x.meses} MSI</span>}
                         </div>
                         <p className="font-medium truncate mt-0.5">{x.concepto}</p>
