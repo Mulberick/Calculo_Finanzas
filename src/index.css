@@ -2,7 +2,7 @@
 @tailwind components;
 @tailwind utilities;
 
-html { background: var(--bg, #524D36); }
+html, body { background: var(--bg, #524D36); overscroll-behavior-y: contain; }
 
 .app {
   --bg: #524D36; --surface: #46412D; --surface-2: #3A3626; --bar: #3B3726;

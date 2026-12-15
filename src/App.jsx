@@ -106,10 +106,17 @@ export default function App() {
   });
   const savingLockRef = useRef(false);
 
-  // Estado de cuenta state
-  const [impMetodo, setImpMetodo] = useState('NU');
-  const [impFile, setImpFile] = useState('');
-  const [drafts, setDrafts] = useState([]);
+  // Estado de cuenta state (auto-guardado en localStorage para no perder ediciones si se recarga)
+  const [savedImport] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_import_drafts_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return null;
+  });
+  const [impMetodo, setImpMetodo] = useState(savedImport?.impMetodo || 'NU');
+  const [impFile, setImpFile] = useState(savedImport?.impFile || '');
+  const [drafts, setDrafts] = useState(Array.isArray(savedImport?.drafts) ? savedImport.drafts : []);
 
   // Movimientos filters & modals
   const [mSearch, setMSearch] = useState('');
@@ -143,15 +150,25 @@ export default function App() {
   }, [pendingBatch]);
 
   useEffect(() => {
+    try {
+      if (drafts.length > 0) {
+        localStorage.setItem('pp_import_drafts_v1', JSON.stringify({ impMetodo, impFile, drafts }));
+      } else {
+        localStorage.removeItem('pp_import_drafts_v1');
+      }
+    } catch (_) {}
+  }, [drafts, impFile, impMetodo]);
+
+  useEffect(() => {
     const onBeforeUnload = e => {
-      if (busy || savingLockRef.current) {
+      if (busy || savingLockRef.current || drafts.length > 0 || pendingBatch.length > 0) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [busy]);
+  }, [busy, drafts.length, pendingBatch.length]);
 
   function toast(msg, kind = 'ok') {
     setToastState({ msg, kind, visible: true });
@@ -1030,7 +1047,7 @@ export default function App() {
                             <button type="button" className="btn" onClick={() => { const all = drafts.every(d => d.inc); setDrafts(drafts.map(d => ({ ...d, inc: !all }))); }}>
                               {drafts.every(d => d.inc) ? 'Quitar selección' : 'Seleccionar todo'}
                             </button>
-                            <button type="button" className="btn" onClick={() => setDrafts([])}>Cancelar</button>
+                            <button type="button" className="btn" onClick={() => { setDrafts([]); setImpFile(''); }}>Cancelar</button>
                           </div>
                         </div>
                         {(() => {
@@ -1112,9 +1129,14 @@ export default function App() {
                         </ul>
                         <div className="sticky bottom-[76px] md:bottom-4 z-20 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-lg" style={{ background: 'var(--bar)', border: '1px solid var(--line)' }}>
                           <p className="text-sm"><strong>{drafts.filter(d => d.inc).length}</strong> de {drafts.length} tickets seleccionados</p>
-                          <button type="button" disabled={busy || !drafts.some(d => d.inc)} onClick={handleImportSave} className="btn btn-primary">
-                            Guardar seleccionados
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button type="button" disabled={busy} onClick={() => { setDrafts([]); setImpFile(''); }} className="btn">
+                              Cancelar
+                            </button>
+                            <button type="button" disabled={busy || !drafts.some(d => d.inc)} onClick={handleImportSave} className="btn btn-primary">
+                              Guardar seleccionados
+                            </button>
+                          </div>
                         </div>
                       </div>
                     )}
