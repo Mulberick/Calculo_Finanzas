@@ -1,14 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_CATS, DEFAULT_METODOS, MESES, MSI_ALL, MSI_STATIC, SAMPLE_STATEMENT,
-  buildDemoMovements, cleanConcept, fdate, fdt, isoDate, money, parseCSVStatement,
-  parseIso, pctS, schedule, suggestCat, sum,
+  advanceSubscriptionDate, buildDemoMovements, cleanConcept, fdate, fdt, isoDate,
+  money, parseCSVStatement, parseIso, pctS, schedule, suggestCat, sum,
 } from './utils/finance';
 import { applyThemeToDom, getPalette } from './utils/themes';
 import { callAppsScript, makeTxId } from './utils/api';
 import { parsePDFStatement } from './utils/pdfStatement';
 import { DashboardGeneral, DashboardMsi } from './components/Dashboards';
 import ConfigTab from './components/ConfigTab';
+import SubscriptionsTab from './components/SubscriptionsTab';
 
 const TODAY = new Date();
 TODAY.setHours(0, 0, 0, 0);
@@ -31,9 +32,11 @@ const TABS = [
 
 const origenBadge = o => o === 'Estado de cuenta'
   ? <span className="badge b-sand">Estado de cuenta</span>
-  : o === 'Ticket'
-    ? <span className="badge b-pri">Ticket</span>
-    : <span className="badge b-neu">Manual</span>;
+  : o === 'Suscripción'
+    ? <span className="badge b-ok">Suscripción</span>
+    : o === 'Ticket'
+      ? <span className="badge b-pri">Ticket</span>
+      : <span className="badge b-neu">Manual</span>;
 
 export default function App() {
   const appRef = useRef(null);
@@ -97,6 +100,15 @@ export default function App() {
   const [customMeses, setCustomMeses] = useState('9');
   const [ticketFile, setTicketFile] = useState(null); // { name, origKb, compKb, w, h, dataUrl }
   const [formErr, setFormErr] = useState({ monto: false, concepto: false });
+  const [subscriptions, setSubscriptions] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_subs_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return [];
+  });
+  const [subRepeat, setSubRepeat] = useState(false);
+  const [subFreq, setSubFreq] = useState('Mensual');
   const [pendingBatch, setPendingBatch] = useState(() => {
     try {
       const s = localStorage.getItem('pp_queue_v1');
@@ -155,6 +167,10 @@ export default function App() {
   }, [categories]);
 
   useEffect(() => {
+    try { localStorage.setItem('pp_subs_v1', JSON.stringify(subscriptions)); } catch (_) {}
+  }, [subscriptions]);
+
+  useEffect(() => {
     try { localStorage.setItem('pp_queue_v1', JSON.stringify(pendingBatch)); } catch (_) {}
   }, [pendingBatch]);
 
@@ -206,6 +222,7 @@ export default function App() {
       const hasEd = edMap && Object.keys(edMap).length > 0;
       setMovs(hasEd ? data.movements.map(m => (edMap[m.id] ? { ...m, ...edMap[m.id] } : m)) : data.movements);
     }
+    if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions);
     if (typeof data.msiRowsCount === 'number') setMsiRowsCount(data.msiRowsCount);
     if (data.sheetUrl || data.sheetName || data.sheetId) {
       setConnStatus(s => ({
@@ -359,7 +376,7 @@ export default function App() {
   function clearRegForm() {
     setMonto(''); setConcepto(''); setPres(''); setTicketFile(null);
     if (ticketInputRef.current) ticketInputRef.current.value = '';
-    setPagoModo('contado'); setFecha(isoDate(TODAY));
+    setPagoModo('contado'); setFecha(isoDate(TODAY)); setSubRepeat(false);
   }
 
   function handleAddToQueue() {
@@ -425,7 +442,23 @@ export default function App() {
           driveConfig: { root: config.driveRoot, tickets: config.driveTickets },
         });
         applyRemoteData(res);
-        toast(`✓ ${res.id || 'Movimiento'} guardado en Google Sheets${newMov.meses ? ` · ${newMov.meses} MSI` : ''}`);
+        if (subRepeat && newMov.meses === 0) {
+          const nextDate = advanceSubscriptionDate(newMov.fecha, subFreq, parseIso(newMov.fecha).getDate());
+          await handleSaveSubscription({
+            activa: true,
+            tipo: newMov.tipo,
+            cat: newMov.cat,
+            concepto: newMov.concepto,
+            pres: newMov.pres,
+            monto: newMov.monto,
+            metodo: newMov.metodo,
+            frecuencia: subFreq,
+            proximoCobro: nextDate,
+            ultimoRegistro: newMov.fecha,
+            diaAncla: parseIso(newMov.fecha).getDate(),
+          }, true);
+        }
+        toast(`✓ ${res.id || 'Movimiento'} guardado en Google Sheets${newMov.meses ? ` · ${newMov.meses} MSI` : subRepeat ? ` · Suscripción ${subFreq}` : ''}`);
         clearRegForm();
       } catch (err) {
         toast(`Error al guardar: ${err.message}`, 'err');
@@ -439,8 +472,17 @@ export default function App() {
         .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
         .reverse();
       setMovs(next);
+      if (subRepeat && newMov.meses === 0) {
+        const nextDate = advanceSubscriptionDate(newMov.fecha, subFreq, parseIso(newMov.fecha).getDate());
+        await handleSaveSubscription({
+          activa: true, tipo: newMov.tipo, cat: newMov.cat, concepto: newMov.concepto,
+          pres: newMov.pres, monto: newMov.monto, metodo: newMov.metodo,
+          frecuencia: subFreq, proximoCobro: nextDate, ultimoRegistro: newMov.fecha,
+          diaAncla: parseIso(newMov.fecha).getDate(),
+        }, true);
+      }
       savingLockRef.current = false;
-      toast(`✓ Guardado en modo local${newMov.meses ? ` · ${newMov.meses} MSI` : ''}`);
+      toast(`✓ Guardado en modo local${newMov.meses ? ` · ${newMov.meses} MSI` : subRepeat ? ` · Suscripción ${subFreq}` : ''}`);
       clearRegForm();
     }
   }
@@ -585,6 +627,144 @@ export default function App() {
       syncFromSheet();
     }
     toast('Cambios pendientes descartados', 'info');
+  }
+
+  // Suscripciones recurrentes
+  async function handleSaveSubscription(sub, silent = false) {
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, {
+          action: 'saveSubscription',
+          clientTxId: makeTxId(),
+          subscription: sub,
+        });
+        applyRemoteData(res);
+        if (!silent) toast(`✓ Suscripción ${res.id || sub.id || ''} guardada`);
+        return true;
+      } catch (err) {
+        toast(`Error al guardar suscripción: ${err.message}`, 'err');
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    }
+    setSubscriptions(prev => {
+      if (sub.id) return prev.map(x => (x.id === sub.id ? { ...x, ...sub } : x));
+      const maxN = prev.reduce((mx, x) => {
+        const m = String(x.id).match(/^SUB-(\d+)$/i);
+        return m ? Math.max(mx, Number(m[1])) : mx;
+      }, 0);
+      return [...prev, { ...sub, id: 'SUB-' + (maxN + 1) }];
+    });
+    if (!silent) toast('✓ Suscripción guardada (modo local)');
+    return true;
+  }
+
+  async function handleDeleteSubscription(id) {
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, {
+          action: 'deleteSubscription',
+          clientTxId: makeTxId(),
+          id,
+        });
+        applyRemoteData(res);
+        toast(`✓ Suscripción ${id} eliminada`);
+      } catch (err) {
+        toast(`Error al eliminar suscripción: ${err.message}`, 'err');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    setSubscriptions(prev => prev.filter(x => x.id !== id));
+    toast(`✓ Suscripción ${id} eliminada (modo local)`);
+  }
+
+  async function handleToggleSubscription(sub) {
+    return handleSaveSubscription({ ...sub, activa: !sub.activa });
+  }
+
+  async function handleRunSubscriptions() {
+    if (config.scriptUrl) {
+      setBusy(true);
+      try {
+        const res = await callAppsScript(config, {
+          action: 'runSubscriptions',
+          clientTxId: makeTxId(),
+        });
+        applyRemoteData(res);
+        toast(res.generated > 0
+          ? `✓ Se registraron ${res.generated} cobro(s) de suscripciones`
+          : 'Al día: no había cobros vencidos pendientes', 'info');
+      } catch (err) {
+        toast(`Error al procesar suscripciones: ${err.message}`, 'err');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const todayIso = isoDate(TODAY);
+    let generated = 0;
+    const newMovs = [];
+    const nextSubs = subscriptions.map(sub => {
+      if (!sub.activa || !sub.proximoCobro || sub.monto <= 0) return sub;
+      let nextIso = sub.proximoCobro;
+      let ultimo = sub.ultimoRegistro || '';
+      let guard = 0;
+      while (nextIso && nextIso <= todayIso && guard < 52) {
+        guard++;
+        if (!ultimo || nextIso > ultimo) {
+          newMovs.push({
+            _s: Date.now() + generated,
+            fecha: nextIso,
+            tipo: sub.tipo || 'Egreso',
+            cat: sub.cat || 'Servicios',
+            concepto: sub.concepto,
+            pres: sub.pres || sub.monto,
+            monto: sub.monto,
+            meses: 0,
+            metodo: sub.metodo || 'NU',
+            ticketUrl: '',
+            origen: 'Suscripción',
+          });
+          ultimo = nextIso;
+          generated++;
+        }
+        nextIso = advanceSubscriptionDate(nextIso, sub.frecuencia, sub.diaAncla);
+      }
+      return { ...sub, proximoCobro: nextIso, ultimoRegistro: ultimo };
+    });
+    if (generated > 0) {
+      const merged = [...movs, ...newMovs]
+        .sort((a, b) => a.fecha.localeCompare(b.fecha))
+        .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
+        .reverse();
+      setMovs(merged);
+      setSubscriptions(nextSubs);
+      toast(`✓ ${generated} cobro(s) de suscripciones registrados (modo local)`);
+    } else {
+      toast('Al día: no había cobros vencidos pendientes', 'info');
+    }
+  }
+
+  async function handleInstallSubscriptionTrigger() {
+    if (!config.scriptUrl) return;
+    setBusy(true);
+    try {
+      const res = await callAppsScript(config, { action: 'installSubscriptionTrigger' });
+      if (res.triggerInstalled) {
+        toast('✓ Activador diario configurado (corre todos los días a las 7 AM)');
+      } else {
+        toast('Ejecuta "setupSubscriptionTrigger" una vez en Apps Script para autorizar el activador diario.', 'info');
+      }
+    } catch (err) {
+      toast(`Para activarlo automáticamente, ejecuta "setupSubscriptionTrigger" una vez en Apps Script (${err.message})`, 'info');
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleDeleteEdit() {
@@ -783,12 +963,28 @@ export default function App() {
             {/* ============ REGISTRAR ============ */}
             {tab === 'registrar' && (
               <div>
-                <div role="tablist" aria-label="Forma de registro" className="flex gap-1 p-1 rounded-xl mb-5 max-w-md" style={{ background: 'var(--surface-2)' }}>
+                <div role="tablist" aria-label="Forma de registro" className="flex gap-1 p-1 rounded-xl mb-5 max-w-xl" style={{ background: 'var(--surface-2)' }}>
                   <button role="tab" aria-selected={regSubTab === 'manual'} onClick={() => setRegSubTab('manual')} className="tabbtn flex-1">Registro rápido</button>
                   <button role="tab" aria-selected={regSubTab === 'import'} onClick={() => setRegSubTab('import')} className="tabbtn flex-1">Estado de cuenta</button>
+                  <button role="tab" aria-selected={regSubTab === 'subs'} onClick={() => setRegSubTab('subs')} className="tabbtn flex-1">
+                    Suscripciones {subscriptions.filter(s => s.activa).length > 0 ? `(${subscriptions.filter(s => s.activa).length})` : ''}
+                  </button>
                 </div>
 
-                {regSubTab === 'manual' ? (
+                {regSubTab === 'subs' ? (
+                  <SubscriptionsTab
+                    subscriptions={subscriptions}
+                    categories={categories}
+                    methods={methods}
+                    busy={busy}
+                    hasScript={Boolean(config.scriptUrl)}
+                    onSaveSubscription={handleSaveSubscription}
+                    onDeleteSubscription={handleDeleteSubscription}
+                    onToggleSubscription={handleToggleSubscription}
+                    onRunSubscriptions={handleRunSubscriptions}
+                    onInstallTrigger={handleInstallSubscriptionTrigger}
+                  />
+                ) : regSubTab === 'manual' ? (
                   <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-6">
                     <form ref={regFormRef} onSubmit={handleRegisterSubmit} onKeyDown={handleFormKeyDown} className="space-y-5 min-w-0 w-full max-w-2xl" noValidate>
                       <div role="radiogroup" aria-label="Tipo de movimiento" className="grid grid-cols-2 gap-1 p-1 rounded-xl" style={{ background: 'var(--surface-2)' }}>
@@ -898,6 +1094,22 @@ export default function App() {
                                 </div>
                               )}
                             </div>
+                          )}
+                        </div>
+                      )}
+
+                      {pagoModo === 'contado' && (
+                        <div className="card p-3.5 flex flex-wrap items-center justify-between gap-3">
+                          <label className="flex items-center gap-2.5 text-sm cursor-pointer">
+                            <input type="checkbox" checked={subRepeat} onChange={e => setSubRepeat(e.target.checked)} className="w-5 h-5" />
+                            <span>Repetir automáticamente como suscripción</span>
+                          </label>
+                          {subRepeat && (
+                            <select value={subFreq} onChange={e => setSubFreq(e.target.value)} className="field w-auto min-w-[130px]" aria-label="Frecuencia de suscripción">
+                              <option value="Semanal">Semanal</option>
+                              <option value="Mensual">Mensual</option>
+                              <option value="Anual">Anual</option>
+                            </select>
                           )}
                         </div>
                       )}
@@ -1264,7 +1476,7 @@ export default function App() {
                       </select></div>
                     <div><label className="block text-xs muted mb-1.5">Origen</label>
                       <select value={fx.origen} onChange={e => setFx({ ...fx, origen: e.target.value })} className="field">
-                        <option>Todos</option><option>Manual</option><option>Ticket</option><option>Estado de cuenta</option>
+                        <option>Todos</option><option>Manual</option><option>Ticket</option><option>Estado de cuenta</option><option>Suscripción</option>
                       </select></div>
                     <div><label className="block text-xs muted mb-1.5">Ordenar</label>
                       <select value={fx.orden} onChange={e => setFx({ ...fx, orden: e.target.value })} className="field">

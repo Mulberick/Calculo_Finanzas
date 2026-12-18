@@ -181,3 +181,22 @@ export function buildDemoMovements() {
     .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
     .reverse();
 }
+
+export function advanceSubscriptionDate(iso, frecuencia, anchorDay) {
+  const d = parseIso(iso);
+  if (frecuencia === 'Semanal') {
+    d.setDate(d.getDate() + 7);
+    return isoDate(d);
+  }
+  const targetDay = Number(anchorDay) || d.getDate();
+  if (frecuencia === 'Anual') {
+    const y = d.getFullYear() + 1;
+    const m = d.getMonth();
+    const maxD = new Date(y, m + 1, 0).getDate();
+    return isoDate(new Date(y, m, Math.min(targetDay, maxD)));
+  }
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const maxD = new Date(y, m + 1, 0).getDate();
+  return isoDate(new Date(y, m, Math.min(targetDay, maxD)));
+}
