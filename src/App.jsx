@@ -127,6 +127,21 @@ export default function App() {
   pendingEditsRef.current = pendingEdits;
   const savingLockRef = useRef(false);
 
+  // Cola de guardado en segundo plano (0 ms de espera al registrar)
+  const [bgQueue, setBgQueue] = useState(() => {
+    try {
+      const s = localStorage.getItem('pp_bg_queue_v1');
+      if (s) return JSON.parse(s);
+    } catch (_) {}
+    return [];
+  });
+  const [bgSyncing, setBgSyncing] = useState(false);
+  const [bgError, setBgError] = useState('');
+  const bgQueueRef = useRef(bgQueue);
+  bgQueueRef.current = bgQueue;
+  const bgRunningRef = useRef(false);
+  const bgPausedRef = useRef(false);
+
   // Estado de cuenta state (auto-guardado en localStorage para no perder ediciones si se recarga)
   const [savedImport] = useState(() => {
     try {
@@ -193,15 +208,25 @@ export default function App() {
   }, [pendingEdits]);
 
   useEffect(() => {
+    try {
+      if (bgQueue.length > 0) localStorage.setItem('pp_bg_queue_v1', JSON.stringify(bgQueue));
+      else localStorage.removeItem('pp_bg_queue_v1');
+    } catch (_) {}
+  }, [bgQueue]);
+
+  useEffect(() => {
     const onBeforeUnload = e => {
-      if (busy || savingLockRef.current || drafts.length > 0 || pendingBatch.length > 0 || Object.keys(pendingEdits).length > 0) {
+      if (
+        busy || savingLockRef.current || bgSyncing || bgQueue.length > 0 ||
+        drafts.length > 0 || pendingBatch.length > 0 || Object.keys(pendingEdits).length > 0
+      ) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [busy, drafts.length, pendingBatch.length, pendingEdits]);
+  }, [busy, bgSyncing, bgQueue.length, drafts.length, pendingBatch.length, pendingEdits]);
 
   function toast(msg, kind = 'ok') {
     setToastState({ msg, kind, visible: true });
@@ -214,13 +239,24 @@ export default function App() {
     setTip({ text, x: e.clientX, y: e.clientY });
   }
 
-  function applyRemoteData(data, editsOverride) {
+  function applyRemoteData(data, editsOverride, bgOverride) {
     if (data.categories) setCategories(data.categories);
     if (data.methods?.length) setMethods(data.methods);
     if (data.movements) {
       const edMap = editsOverride !== undefined ? editsOverride : pendingEditsRef.current;
       const hasEd = edMap && Object.keys(edMap).length > 0;
-      setMovs(hasEd ? data.movements.map(m => (edMap[m.id] ? { ...m, ...edMap[m.id] } : m)) : data.movements);
+      let nextMovs = hasEd ? data.movements.map(m => (edMap[m.id] ? { ...m, ...edMap[m.id] } : m)) : data.movements;
+      const remainingBg = bgOverride !== undefined ? bgOverride : bgQueueRef.current;
+      if (Array.isArray(remainingBg) && remainingBg.length > 0) {
+        const bgOptimistic = remainingBg.map(q => ({
+          ...q.movement,
+          id: '⏳',
+          _bgQid: q.qid,
+          ticketUrl: q.ticketBase64 || '',
+        })).reverse();
+        nextMovs = [...bgOptimistic, ...nextMovs];
+      }
+      setMovs(nextMovs);
     }
     if (Array.isArray(data.subscriptions)) setSubscriptions(data.subscriptions);
     if (typeof data.msiRowsCount === 'number') setMsiRowsCount(data.msiRowsCount);
@@ -423,65 +459,121 @@ export default function App() {
     }
   }
 
+  async function processBgQueue() {
+    if (bgRunningRef.current || bgPausedRef.current || !config.scriptUrl) return;
+    const batch = [...bgQueueRef.current];
+    if (!batch.length) return;
+    bgRunningRef.current = true;
+    setBgSyncing(true);
+    setBgError('');
+    try {
+      let res;
+      if (batch.length === 1) {
+        const job = batch[0];
+        res = await callAppsScript(config, {
+          action: 'saveMovement',
+          clientTxId: job.qid,
+          movement: job.movement,
+          ticketBase64: job.ticketBase64 || '',
+          driveConfig: job.driveConfig || { root: config.driveRoot, tickets: config.driveTickets },
+        });
+      } else {
+        res = await callAppsScript(config, {
+          action: 'importBatch',
+          clientTxId: batch.map(j => j.qid).join('_').slice(0, 120),
+          movements: batch.map(j => ({ ...j.movement, ticketBase64: j.ticketBase64 || '' })),
+          driveConfig: batch[0].driveConfig || { root: config.driveRoot, tickets: config.driveTickets },
+        });
+      }
+
+      // Procesar suscripciones ligadas si las hubiera
+      for (const job of batch) {
+        if (job.subscription) {
+          const subRes = await callAppsScript(config, {
+            action: 'saveSubscription',
+            clientTxId: 'sub_' + job.qid,
+            subscription: job.subscription,
+          });
+          if (subRes && Array.isArray(subRes.subscriptions)) {
+            res = { ...res, subscriptions: subRes.subscriptions };
+          }
+        }
+      }
+
+      const doneIds = new Set(batch.map(j => j.qid));
+      const remaining = bgQueueRef.current.filter(j => !doneIds.has(j.qid));
+      bgQueueRef.current = remaining;
+      setBgQueue(remaining);
+      applyRemoteData(res, undefined, remaining);
+
+      if (remaining.length === 0) {
+        toast(`✓ ${batch.length === 1 ? (res.id || 'Movimiento') + ' guardado' : batch.length + ' movimientos guardados'} en Google Sheets`);
+      }
+    } catch (err) {
+      bgPausedRef.current = true;
+      setBgError(err.message || 'Error de conexión');
+      toast(`Guardado en espera (${bgQueueRef.current.length}): ${err.message}`, 'err');
+    } finally {
+      bgRunningRef.current = false;
+      setBgSyncing(false);
+    }
+  }
+
+  useEffect(() => {
+    if (bgQueue.length > 0 && config.scriptUrl && !bgRunningRef.current && !bgPausedRef.current) {
+      processBgQueue();
+    }
+  }, [bgQueue, config.scriptUrl]);
+
   async function handleRegisterSubmit(e) {
     e.preventDefault();
-    if (savingLockRef.current) return;
     const item = buildDraftFromForm();
     if (!item) return;
-    savingLockRef.current = true;
     const { _qid, ticketName, ticketBase64, ...newMov } = item;
 
+    const subPayload = subRepeat && newMov.meses === 0
+      ? {
+          activa: true,
+          tipo: newMov.tipo,
+          cat: newMov.cat,
+          concepto: newMov.concepto,
+          pres: newMov.pres,
+          monto: newMov.monto,
+          metodo: newMov.metodo,
+          frecuencia: subFreq,
+          proximoCobro: advanceSubscriptionDate(newMov.fecha, subFreq, parseIso(newMov.fecha).getDate()),
+          ultimoRegistro: newMov.fecha,
+          diaAncla: parseIso(newMov.fecha).getDate(),
+        }
+      : null;
+
     if (config.scriptUrl) {
-      setBusy(true);
-      try {
-        const res = await callAppsScript(config, {
-          action: 'saveMovement',
-          clientTxId: _qid,
+      // Guardado instantáneo en pantalla + envío automático en segundo plano
+      const optimistic = { ...newMov, id: '⏳', _bgQid: _qid, ticketUrl: ticketBase64 || '' };
+      setMovs(prev => [optimistic, ...prev]);
+      clearRegForm();
+      bgPausedRef.current = false;
+      setBgError('');
+      setBgQueue(prev => [
+        ...prev,
+        {
+          qid: _qid,
           movement: newMov,
           ticketBase64: ticketBase64 || '',
           driveConfig: { root: config.driveRoot, tickets: config.driveTickets },
-        });
-        applyRemoteData(res);
-        if (subRepeat && newMov.meses === 0) {
-          const nextDate = advanceSubscriptionDate(newMov.fecha, subFreq, parseIso(newMov.fecha).getDate());
-          await handleSaveSubscription({
-            activa: true,
-            tipo: newMov.tipo,
-            cat: newMov.cat,
-            concepto: newMov.concepto,
-            pres: newMov.pres,
-            monto: newMov.monto,
-            metodo: newMov.metodo,
-            frecuencia: subFreq,
-            proximoCobro: nextDate,
-            ultimoRegistro: newMov.fecha,
-            diaAncla: parseIso(newMov.fecha).getDate(),
-          }, true);
-        }
-        toast(`✓ ${res.id || 'Movimiento'} guardado en Google Sheets${newMov.meses ? ` · ${newMov.meses} MSI` : subRepeat ? ` · Suscripción ${subFreq}` : ''}`);
-        clearRegForm();
-      } catch (err) {
-        toast(`Error al guardar: ${err.message}`, 'err');
-      } finally {
-        setBusy(false);
-        savingLockRef.current = false;
-      }
+          subscription: subPayload,
+        },
+      ]);
+      toast(`✓ Guardado (sincronizando en segundo plano…)`, 'info');
     } else {
       const next = [...movs, { ...newMov, _s: Date.now(), ticketUrl: ticketBase64 || '' }]
         .sort((a, b) => a.fecha.localeCompare(b.fecha))
         .map((m, i) => ({ ...m, id: 'MOV-' + (i + 1) }))
         .reverse();
       setMovs(next);
-      if (subRepeat && newMov.meses === 0) {
-        const nextDate = advanceSubscriptionDate(newMov.fecha, subFreq, parseIso(newMov.fecha).getDate());
-        await handleSaveSubscription({
-          activa: true, tipo: newMov.tipo, cat: newMov.cat, concepto: newMov.concepto,
-          pres: newMov.pres, monto: newMov.monto, metodo: newMov.metodo,
-          frecuencia: subFreq, proximoCobro: nextDate, ultimoRegistro: newMov.fecha,
-          diaAncla: parseIso(newMov.fecha).getDate(),
-        }, true);
+      if (subPayload) {
+        await handleSaveSubscription(subPayload, true);
       }
-      savingLockRef.current = false;
       toast(`✓ Guardado en modo local${newMov.meses ? ` · ${newMov.meses} MSI` : subRepeat ? ` · Suscripción ${subFreq}` : ''}`);
       clearRegForm();
     }
@@ -592,6 +684,10 @@ export default function App() {
   async function handleFlushEdits() {
     const list = Object.values(pendingEdits);
     if (!list.length || savingLockRef.current) return;
+    if (bgQueueRef.current.length > 0 || bgRunningRef.current) {
+      toast('Espera un segundo a que termine el guardado en segundo plano.', 'info');
+      return;
+    }
     if (config.scriptUrl) {
       savingLockRef.current = true;
       setBusy(true);
@@ -769,6 +865,10 @@ export default function App() {
 
   async function handleDeleteEdit() {
     if (!editing || savingLockRef.current) return;
+    if (bgQueueRef.current.length > 0 || bgRunningRef.current) {
+      toast('Espera un segundo a que termine el guardado en segundo plano.', 'info');
+      return;
+    }
     if (!confirmDel) { setConfirmDel(true); return; }
     const id = editing.id;
     const otherEdits = Object.keys(pendingEdits).filter(k => k !== id);
@@ -948,6 +1048,14 @@ export default function App() {
               <h1 className="text-lg md:text-xl font-semibold truncate">{currentTabObj?.long}</h1>
             </div>
             <div className="flex items-center gap-2">
+              {bgQueue.length > 0 && (
+                <button type="button"
+                  onClick={() => { if (bgError) { bgPausedRef.current = false; setBgError(''); processBgQueue(); } }}
+                  title={bgError || 'Guardando movimientos pendientes en segundo plano (no recargues)'}
+                  className={`badge min-h-[28px] px-2.5 ${bgError ? 'b-neg cursor-pointer' : 'b-sand'}`}>
+                  {bgError ? `⚠ ${bgQueue.length} pendiente(s) · Reintentar` : `⏳ Guardando (${bgQueue.length})…`}
+                </button>
+              )}
               <button type="button" onClick={() => setTab('conexion')} title={connStatus.message}
                 aria-label={`Estado de conexión: ${busy ? 'Sincronizando' : connStatus.connected ? 'Conectado a Google Sheets' : 'Modo local'}. Abrir configuración`}
                 className={`badge cursor-pointer min-h-[28px] px-2.5 ${busy ? 'b-sand' : connStatus.connected ? 'b-ok' : 'b-sand'}`}>
@@ -1541,7 +1649,11 @@ export default function App() {
                             <td className="px-3 py-1.5 whitespace-nowrap">{x.metodo}</td>
                             <td className="px-3 py-1.5">{origenBadge(x.origen)}</td>
                             <td className="px-3 py-1.5">{x.ticketUrl ? <button type="button" onClick={() => openTicketViewer(x)} className="btn w-11 px-0">🧾</button> : <span className="muted">—</span>}</td>
-                            <td className="px-3 py-1.5"><button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn">Editar</button></td>
+                            <td className="px-3 py-1.5">
+                              {x._bgQid
+                                ? <span className="text-xs muted">Sincronizando…</span>
+                                : <button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn">Editar</button>}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -1567,7 +1679,7 @@ export default function App() {
                       </div>
                       <div className="flex flex-col gap-1 shrink-0">
                         {x.ticketUrl && <button type="button" onClick={() => openTicketViewer(x)} className="btn w-11 px-0">🧾</button>}
-                        <button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn w-11 px-0">✎</button>
+                        {!x._bgQid && <button type="button" onClick={() => { setEditing({ ...x }); setConfirmDel(false); }} className="btn w-11 px-0">✎</button>}
                       </div>
                     </li>
                   ))}
